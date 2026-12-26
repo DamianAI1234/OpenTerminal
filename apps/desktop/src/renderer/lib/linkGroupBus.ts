@@ -158,6 +158,7 @@ declare global {
           message: string
         }) => void
       ) => () => void
+      onCycleTab?: (listener: (delta: -1 | 1) => void) => () => void
       broadcastLinkUpdate: (payload: LinkGroupSyncPayload) => void
       onLinkGroupSync: (listener: (payload: LinkGroupSyncPayload) => void) => () => void
     }

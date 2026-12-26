@@ -191,6 +191,8 @@ export const App: React.FC = () => {
     if (savedTab && PRIMARY_WORKSPACES.some((w) => w.id === savedTab)) return savedTab as WorkspaceTabId
     return 'MARKETS'
   })
+  const activeTabRef = useRef<WorkspaceTabId>(activeTab)
+  activeTabRef.current = activeTab
   // Keep visited tabs mounted (hidden via display:none) so cycling across tabs is 0ms & preserves chart/scroll state
   const [visitedTabs, setVisitedTabs] = useState<WorkspaceTabId[]>(() => [activeTab])
   const [secondaryTab, setSecondaryTab] = useState<WorkspaceTabId>(() => {
@@ -295,6 +297,13 @@ export const App: React.FC = () => {
     setActiveTab(tab)
     setVisitedTabs((prev) => (prev.includes(tab) ? prev : [...prev, tab]))
     if (!isPopout) updatePreferences({ activeTab: tab })
+  }
+
+  const cycleMainTab = (delta: -1 | 1): void => {
+    const curIdx = PRIMARY_WORKSPACES.findIndex((w) => w.id === activeTabRef.current)
+    const baseIdx = curIdx >= 0 ? curIdx : 0
+    const nextIdx = (baseIdx + delta + PRIMARY_WORKSPACES.length) % PRIMARY_WORKSPACES.length
+    activateTab(PRIMARY_WORKSPACES[nextIdx].id)
   }
 
   const verifyGatewayAccess = async (): Promise<void> => {
@@ -480,9 +489,34 @@ export const App: React.FC = () => {
     })
   }, [linkGroup])
 
-  // Global Cmd+K / '/' Shortcut
+  const gatewayGateRef = useRef(gatewayGate)
+  gatewayGateRef.current = gatewayGate
+
+  // Electron main-process Ctrl+Option+Left/Right tab cycling (works even inside TradingView iframes!)
+  useEffect(() => {
+    if (isPopout || !window.terminalBridge?.onCycleTab) return
+    return window.terminalBridge.onCycleTab((delta) => {
+      if (gatewayGateRef.current) return
+      cycleMainTab(delta)
+    })
+  }, [isPopout])
+
+  // Global Cmd+K / '/' / Escape / Ctrl+Option+Left|Right Shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
+      // Browser fallback when running outside Electron (Electron handles this via before-input-event)
+      if (!window.terminalBridge?.onCycleTab && !isPopout && e.ctrlKey && e.altKey && !e.metaKey && !e.shiftKey) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault()
+          if (!gatewayGateRef.current) cycleMainTab(-1)
+          return
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault()
+          if (!gatewayGateRef.current) cycleMainTab(1)
+          return
+        }
+      }
       const tag = (e.target as HTMLElement)?.tagName
       const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -508,7 +542,7 @@ export const App: React.FC = () => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [isPopout])
 
   const updateActiveSymbol = (
     rawSym: string,
@@ -1090,7 +1124,8 @@ export const App: React.FC = () => {
           {PRIMARY_WORKSPACES.map((ws) => (
             <button
               key={ws.id}
-              className={`ws-nav-tab ${activeTab === ws.id ? 'active' : ''}`}
+              className={`ws-nav-tab ${activeTab === ws.id && !profileScreenOpen ? 'active' : ''}`}
+              title={`${ws.label} (Cycle tabs: ⌃⌥← / ⌃⌥→)`}
               onClick={() => activateTab(ws.id)}
             >
               {ws.label}

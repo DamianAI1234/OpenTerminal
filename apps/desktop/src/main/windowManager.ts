@@ -52,6 +52,23 @@ export class MultiMonitorWindowManager {
     })
   }
 
+  private attachTabShortcutHandler(win: BrowserWindow): void {
+    // Intercept Ctrl+Option+Left/Right at the BrowserWindow level so tab cycling
+    // works reliably even when focus is inside cross-origin TradingView iframes.
+    win.webContents.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') return
+      if (input.control && input.alt && !input.meta && !input.shift) {
+        if (input.key === 'ArrowLeft') {
+          event.preventDefault()
+          win.webContents.send('terminal:cycle-tab', -1)
+        } else if (input.key === 'ArrowRight') {
+          event.preventDefault()
+          win.webContents.send('terminal:cycle-tab', 1)
+        }
+      }
+    })
+  }
+
   private sanitizeSavedBounds(
     bounds?: { x: number; y: number; width: number; height: number }
   ): { x: number; y: number; width: number; height: number } | undefined {
@@ -91,6 +108,7 @@ export class MultiMonitorWindowManager {
     })
 
     this.attachExternalLinkHandler(win)
+    this.attachTabShortcutHandler(win)
     this.loadRendererUrl(win)
     this.mainWin = win
     win.on('closed', () => {

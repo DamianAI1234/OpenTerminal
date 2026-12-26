@@ -43,6 +43,15 @@ const terminalBridge = {
       ipcRenderer.removeListener('terminal:update-progress', handler)
     }
   },
+  onCycleTab: (listener: (delta: -1 | 1) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, delta: -1 | 1): void => {
+      listener(delta)
+    }
+    ipcRenderer.on('terminal:cycle-tab', handler)
+    return () => {
+      ipcRenderer.removeListener('terminal:cycle-tab', handler)
+    }
+  },
   broadcastLinkUpdate: (payload: LinkGroupSyncPayload) => {
     ipcRenderer.send('terminal:broadcast-link', payload)
   },
