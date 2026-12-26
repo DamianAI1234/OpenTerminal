@@ -39,13 +39,6 @@ function fmtTapePrice(val: number): string {
   return val.toFixed(4)
 }
 
-function badgeMeta(item: TickerTapeItem): { label: string; cls: string } {
-  if (item.group === 'HOLDING') return { label: 'HOLD', cls: 'tape-tag-hold' }
-  if (item.group === 'WATCHLIST') return { label: 'WATCH', cls: 'tape-tag-watch' }
-  if (item.symbol.startsWith('^')) return { label: 'IDX', cls: 'tape-tag-idx' }
-  return { label: 'CORE', cls: 'tape-tag-idx' }
-}
-
 export const GlobalTickerTape: React.FC<GlobalTickerTapeProps> = ({
   activeSymbol,
   onSelectSymbol,
@@ -212,7 +205,6 @@ export const GlobalTickerTape: React.FC<GlobalTickerTapeProps> = ({
     const dirCls = isPos ? 'up' : isNeg ? 'down' : 'flat'
     const flash = flashMap[item.symbol]
     const isFocused = item.symbol.toUpperCase() === activeSymbol.toUpperCase()
-    const tag = badgeMeta(item)
 
     return (
       <button
@@ -223,7 +215,6 @@ export const GlobalTickerTape: React.FC<GlobalTickerTapeProps> = ({
         onClick={() => onSelectSymbol(item.symbol)}
         onDoubleClick={() => onOpenChart(item.symbol)}
       >
-        <span className={`tape-tag ${tag.cls}`}>{tag.label}</span>
         <span className="ticker-chip-sym">{item.display_label}</span>
         <span className="ticker-chip-px">{fmtTapePrice(item.last)}</span>
         <span className={`ticker-chip-chg ${isPos ? 'pos' : isNeg ? 'neg' : 'muted'}`}>

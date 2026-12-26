@@ -78,21 +78,41 @@ export function saveBiometricCredentials(email: string, password: string): Biome
   return getBiometricVaultStatus()
 }
 
+let activeUnlockPromise: Promise<{ email: string; password: string }> | null = null
+
 export async function unlockBiometricCredentials(): Promise<{ email: string; password: string }> {
-  const status = getBiometricVaultStatus()
-  if (!status.hasSavedCredentials) {
-    throw new Error('No saved macOS Keychain credentials found on this Mac.')
+  if (activeUnlockPromise) {
+    return activeUnlockPromise
   }
-  if (status.touchIdAvailable) {
-    await systemPreferences.promptTouchID('unlock your OpenTerminal account and encrypted API vault')
+
+  const run = async (): Promise<{ email: string; password: string }> => {
+    const status = getBiometricVaultStatus()
+    if (!status.hasSavedCredentials) {
+      throw new Error('No saved macOS Keychain credentials found on this Mac.')
+    }
+    if (status.touchIdAvailable) {
+      await systemPreferences.promptTouchID('unlock your OpenTerminal account and encrypted API vault')
+    }
+    const encrypted = readFileSync(getVaultBinPath())
+    let decrypted = ''
+    try {
+      decrypted = safeStorage.decryptString(encrypted)
+    } catch {
+      throw new Error(
+        'macOS Keychain needs to re-link after an app update. Sign in once with your password (keep Touch ID checked) to re-enable Touch ID.'
+      )
+    }
+    const parsed = JSON.parse(decrypted) as { email?: string; password?: string }
+    if (!parsed?.email || !parsed?.password) {
+      throw new Error('Saved Keychain credentials were corrupted. Please sign in once with your password.')
+    }
+    return { email: parsed.email, password: parsed.password }
   }
-  const encrypted = readFileSync(getVaultBinPath())
-  const decrypted = safeStorage.decryptString(encrypted)
-  const parsed = JSON.parse(decrypted) as { email?: string; password?: string }
-  if (!parsed?.email || !parsed?.password) {
-    throw new Error('Saved Keychain credentials were corrupted. Please sign in once with your password.')
-  }
-  return { email: parsed.email, password: parsed.password }
+
+  activeUnlockPromise = run().finally(() => {
+    activeUnlockPromise = null
+  })
+  return activeUnlockPromise
 }
 
 export function clearBiometricCredentials(): BiometricStatus {

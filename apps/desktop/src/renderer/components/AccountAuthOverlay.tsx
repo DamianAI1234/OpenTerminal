@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Cloud, Fingerprint, Lock, ShieldCheck, UserPlus } from 'lucide-react'
 import { clearClientCaches, KeysVaultResponse, terminalApi } from '../lib/api'
 import { CLIENT_APP_VERSION } from '../lib/gatewayConfig'
@@ -34,23 +34,10 @@ export const AccountAuthOverlay: React.FC<AccountAuthOverlayProps> = ({ onAuthen
     savedEmail: string | null
   } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [touchIdBusy, setTouchIdBusy] = useState(false)
   const [errorMsg, setErrorMsg] = useState('')
   const [infoMsg, setInfoMsg] = useState('')
-
-  useEffect(() => {
-    const bio = window.terminalBridge?.biometric
-    if (!bio) return
-    bio
-      .getStatus()
-      .then((st) => {
-        setBiometricStatus(st)
-        if (st.hasSavedCredentials && st.savedEmail) {
-          setTab('SIGN_IN')
-          setEmail((prev) => prev || st.savedEmail || '')
-        }
-      })
-      .catch(() => {})
-  }, [])
+  const autoPromptedRef = useRef(false)
 
   const syncBridge = {
     exportLocalKeys: async () => (await terminalApi.exportKeysForSync()).keys,
@@ -61,30 +48,66 @@ export const AccountAuthOverlay: React.FC<AccountAuthOverlayProps> = ({ onAuthen
     restoreLocalPortfolio: (portfolio: Record<string, unknown>) => terminalApi.restorePortfolioState(portfolio)
   }
 
-  const handleTouchIdUnlock = async (): Promise<void> => {
+  const handleTouchIdUnlock = async (statusOverride?: {
+    touchIdAvailable: boolean
+  }): Promise<void> => {
     const bio = window.terminalBridge?.biometric
     if (!bio) return
     setErrorMsg('')
     setInfoMsg('')
     setBusy(true)
+    setTouchIdBusy(true)
     try {
       const creds = await bio.unlock()
       const res = await signInWithSupabase({ email: creds.email, password: creds.password })
       const synced = await hydrateAndSyncAccountAfterAuth(res.session, res.profile, creds.password, syncBridge)
       clearClientCaches()
       const freshVault = await terminalApi.getKeysStatus().catch(() => null)
+      const usedTouchId = statusOverride?.touchIdAvailable ?? biometricStatus?.touchIdAvailable
       onAuthenticated({
         profile: synced.profile,
         vault: freshVault,
-        summaryText: `Unlocked via ${biometricStatus?.touchIdAvailable ? 'Touch ID' : 'macOS Keychain'} (${creds.email}).`
+        summaryText: `Unlocked via ${usedTouchId ? 'Touch ID' : 'macOS Keychain'} (${creds.email}).`
       })
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Touch ID unlock failed.'
       if (!/cancel/i.test(msg)) setErrorMsg(msg)
     } finally {
       setBusy(false)
+      setTouchIdBusy(false)
     }
   }
+
+  useEffect(() => {
+    const bio = window.terminalBridge?.biometric
+    if (!bio) return
+    let cancelled = false
+    let autoTimer: number | null = null
+    bio
+      .getStatus()
+      .then((st) => {
+        if (cancelled) return
+        setBiometricStatus(st)
+        if (st.hasSavedCredentials && st.savedEmail) {
+          setTab('SIGN_IN')
+          setEmail((prev) => prev || st.savedEmail || '')
+          // Automatically prompt native macOS Touch ID once when landing on the Login menu
+          if (st.touchIdAvailable && !autoPromptedRef.current) {
+            autoPromptedRef.current = true
+            autoTimer = window.setTimeout(() => {
+              if (!cancelled) {
+                void handleTouchIdUnlock(st)
+              }
+            }, 220)
+          }
+        }
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+      if (autoTimer !== null) window.clearTimeout(autoTimer)
+    }
+  }, [])
 
   const handleSubmit = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
@@ -234,7 +257,7 @@ export const AccountAuthOverlay: React.FC<AccountAuthOverlayProps> = ({ onAuthen
             type="button"
             className="terminal-btn active"
             disabled={busy}
-            onClick={handleTouchIdUnlock}
+            onClick={() => void handleTouchIdUnlock()}
             style={{
               padding: '11px 16px',
               fontSize: 12.5,
@@ -250,8 +273,14 @@ export const AccountAuthOverlay: React.FC<AccountAuthOverlayProps> = ({ onAuthen
           >
             <Fingerprint size={16} style={{ color: '#2ee8a5' }} />
             <span>
-              {biometricStatus.touchIdAvailable ? 'Unlock with Touch ID' : 'Unlock with macOS Keychain'}
-              {biometricStatus.savedEmail ? ` (${biometricStatus.savedEmail})` : ''}
+              {touchIdBusy
+                ? biometricStatus.touchIdAvailable
+                  ? 'Waiting for Touch ID...'
+                  : 'Unlocking with macOS Keychain...'
+                : biometricStatus.touchIdAvailable
+                  ? 'Unlock with Touch ID'
+                  : 'Unlock with macOS Keychain'}
+              {!touchIdBusy && biometricStatus.savedEmail ? ` (${biometricStatus.savedEmail})` : ''}
             </span>
           </button>
         )}
