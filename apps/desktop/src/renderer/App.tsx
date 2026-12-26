@@ -492,7 +492,7 @@ export const App: React.FC = () => {
   const gatewayGateRef = useRef(gatewayGate)
   gatewayGateRef.current = gatewayGate
 
-  // Electron main-process Ctrl+Option+Left/Right tab cycling (works even inside TradingView iframes!)
+  // Electron main-process Command+Option+Left/Right (⌘⌥←/→) tab cycling (works even inside TradingView iframes!)
   useEffect(() => {
     if (isPopout || !window.terminalBridge?.onCycleTab) return
     return window.terminalBridge.onCycleTab((delta) => {
@@ -501,11 +501,11 @@ export const App: React.FC = () => {
     })
   }, [isPopout])
 
-  // Global Cmd+K / '/' / Escape / Ctrl+Option+Left|Right Shortcuts
+  // Global Cmd+K / '/' / Escape / Cmd+Option+Left|Right Shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       // Browser fallback when running outside Electron (Electron handles this via before-input-event)
-      if (!window.terminalBridge?.onCycleTab && !isPopout && e.ctrlKey && e.altKey && !e.metaKey && !e.shiftKey) {
+      if (!window.terminalBridge?.onCycleTab && !isPopout && e.metaKey && e.altKey && !e.ctrlKey && !e.shiftKey) {
         if (e.key === 'ArrowLeft') {
           e.preventDefault()
           if (!gatewayGateRef.current) cycleMainTab(-1)
@@ -1125,7 +1125,7 @@ export const App: React.FC = () => {
             <button
               key={ws.id}
               className={`ws-nav-tab ${activeTab === ws.id && !profileScreenOpen ? 'active' : ''}`}
-              title={`${ws.label} (Cycle tabs: ⌃⌥← / ⌃⌥→)`}
+              title={`${ws.label} (Cycle tabs: ⌘⌥← / ⌘⌥→)`}
               onClick={() => activateTab(ws.id)}
             >
               {ws.label}

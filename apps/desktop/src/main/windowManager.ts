@@ -53,11 +53,11 @@ export class MultiMonitorWindowManager {
   }
 
   private attachTabShortcutHandler(win: BrowserWindow): void {
-    // Intercept Ctrl+Option+Left/Right at the BrowserWindow level so tab cycling
+    // Intercept Command+Option+Left/Right (⌘⌥← / ⌘⌥→) at the BrowserWindow level so tab cycling
     // works reliably even when focus is inside cross-origin TradingView iframes.
     win.webContents.on('before-input-event', (event, input) => {
       if (input.type !== 'keyDown') return
-      if (input.control && input.alt && !input.meta && !input.shift) {
+      if (input.meta && input.alt && !input.control && !input.shift) {
         if (input.key === 'ArrowLeft') {
           event.preventDefault()
           win.webContents.send('terminal:cycle-tab', -1)
