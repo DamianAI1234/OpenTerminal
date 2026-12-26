@@ -121,6 +121,43 @@ declare global {
       saveMonitorLayout: () => Promise<{ savedPopouts: number }>
       restoreMonitorLayout: () => Promise<{ restoredPopouts: number }>
       openExternal: (url: string) => Promise<void>
+      biometric?: {
+        getStatus: () => Promise<{
+          supported: boolean
+          touchIdAvailable: boolean
+          encryptionAvailable: boolean
+          hasSavedCredentials: boolean
+          savedEmail: string | null
+        }>
+        saveCredentials: (
+          email: string,
+          password: string
+        ) => Promise<{
+          supported: boolean
+          touchIdAvailable: boolean
+          encryptionAvailable: boolean
+          hasSavedCredentials: boolean
+          savedEmail: string | null
+        }>
+        unlock: () => Promise<{ email: string; password: string }>
+        clear: () => Promise<{
+          supported: boolean
+          touchIdAvailable: boolean
+          encryptionAvailable: boolean
+          hasSavedCredentials: boolean
+          savedEmail: string | null
+        }>
+      }
+      installUpdate?: (downloadUrl: string) => Promise<{ started: boolean; targetApp: string }>
+      onUpdateProgress?: (
+        listener: (progress: {
+          stage: 'DOWNLOADING' | 'VERIFYING' | 'INSTALLING' | 'ERROR'
+          percent: number
+          bytesLoaded: number
+          bytesTotal: number
+          message: string
+        }) => void
+      ) => () => void
       broadcastLinkUpdate: (payload: LinkGroupSyncPayload) => void
       onLinkGroupSync: (listener: (payload: LinkGroupSyncPayload) => void) => () => void
     }

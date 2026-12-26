@@ -716,8 +716,8 @@ export async function fetchCloudReleasePolicy(bypassLockoutForAdmin = false): Pr
   if (!isSupabaseConfigured()) return null
   try {
     const rows = await sbFetchJson<CloudReleasePolicy[]>(
-      '/rest/v1/app_releases?id=eq.production&select=*',
-      { method: 'GET' }
+      `/rest/v1/app_releases?id=eq.production&select=*`,
+      { method: 'GET', cache: 'no-store' }
     )
     const policy = Array.isArray(rows) && rows[0] ? rows[0] : null
     if (!policy) return null

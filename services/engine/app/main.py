@@ -140,7 +140,7 @@ def get_ctx() -> EngineContext:
     return ctx
 
 
-ENGINE_VERSION = "2.16.0"
+ENGINE_VERSION = "2.17.0"
 
 
 def _prewarm_core_workloads() -> None:

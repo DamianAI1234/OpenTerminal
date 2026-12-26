@@ -1,4 +1,5 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
+import { Download } from 'lucide-react'
 import {
   CLIENT_APP_VERSION,
   GatewayGateEvent,
@@ -22,6 +23,54 @@ export const GatewayGateOverlay: React.FC<GatewayGateOverlayProps> = ({ gate, on
   const [inviteToken, setInviteToken] = useState(initialConn.inviteToken)
   const [busy, setBusy] = useState(false)
   const [errMsg, setErrMsg] = useState('')
+  const [installingUpdate, setInstallingUpdate] = useState(false)
+  const [updateProgress, setUpdateProgress] = useState<{
+    stage: 'DOWNLOADING' | 'VERIFYING' | 'INSTALLING' | 'ERROR'
+    percent: number
+    bytesLoaded: number
+    bytesTotal: number
+    message: string
+  } | null>(null)
+
+  useEffect(() => {
+    const unsub = window.terminalBridge?.onUpdateProgress?.((prog) => {
+      setUpdateProgress(prog)
+      if (prog.stage === 'ERROR') {
+        setInstallingUpdate(false)
+        setErrMsg(prog.message)
+      }
+    })
+    return () => {
+      unsub?.()
+    }
+  }, [])
+
+  const targetDownloadUrl =
+    gate.kind === 'UPDATE_REQUIRED'
+      ? gate.downloadUrl || 'https://github.com/DamianAI1234/OpenTerminal/releases/latest/download/OpenTerminal-arm64.dmg'
+      : ''
+
+  const handleAutoInstallUpdate = async (): Promise<void> => {
+    if (!window.terminalBridge?.installUpdate) {
+      openExternal(targetDownloadUrl)
+      return
+    }
+    setErrMsg('')
+    setInstallingUpdate(true)
+    setUpdateProgress({
+      stage: 'DOWNLOADING',
+      percent: 0,
+      bytesLoaded: 0,
+      bytesTotal: 0,
+      message: 'Starting automatic download & replacement...'
+    })
+    try {
+      await window.terminalBridge.installUpdate(targetDownloadUrl)
+    } catch (err) {
+      setInstallingUpdate(false)
+      setErrMsg(err instanceof Error ? err.message : 'Auto-install failed. Try Manual Download instead.')
+    }
+  }
 
   const openExternal = (url: string): void => {
     if (!url) return
@@ -180,33 +229,86 @@ export const GatewayGateOverlay: React.FC<GatewayGateOverlayProps> = ({ gate, on
             </div>
           ) : null}
 
-          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 4 }}>
+          {updateProgress && (
+            <div
+              style={{
+                padding: '10px 12px',
+                borderRadius: 10,
+                background: 'rgba(46, 232, 165, 0.06)',
+                border: '1px solid rgba(46, 232, 165, 0.28)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span className="mono" style={{ fontSize: 10.5, color: '#e2e8f0', fontWeight: 600 }}>
+                  {updateProgress.message}
+                </span>
+                <span className="mono pos" style={{ fontSize: 10.5, fontWeight: 700 }}>
+                  {updateProgress.percent}%
+                </span>
+              </div>
+              <div style={{ height: 6, borderRadius: 99, background: 'rgba(255,255,255,0.09)', overflow: 'hidden' }}>
+                <div
+                  style={{
+                    width: `${Math.max(4, updateProgress.percent)}%`,
+                    height: '100%',
+                    borderRadius: 99,
+                    background: 'linear-gradient(90deg, #2ee8a5, #38bdf8)',
+                    transition: 'width 180ms ease'
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {errMsg && (
+            <div className="mono neg" style={{ fontSize: 11, padding: '7px 10px', borderRadius: 8, background: 'rgba(248,113,113,0.08)' }}>
+              {errMsg}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
             <button
               type="button"
               className="terminal-btn active"
+              disabled={installingUpdate || busy}
               style={{
                 flex: 1,
-                padding: '10px 18px',
+                padding: '10px 16px',
                 fontSize: 12.5,
                 fontWeight: 700,
                 background: 'linear-gradient(90deg, rgba(46,232,165,0.22), rgba(56,189,248,0.22))',
                 borderColor: 'rgba(46,232,165,0.55)',
-                color: '#f8fafc'
+                color: '#f8fafc',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 7
               }}
-              onClick={() =>
-                openExternal(
-                  gate.downloadUrl ||
-                    'https://github.com/DamianAI1234/OpenTerminal/releases/latest/download/OpenTerminal-arm64.dmg'
-                )
-              }
+              onClick={handleAutoInstallUpdate}
             >
-              Download OpenTerminal v{gate.latestVersion || gate.minRequiredVersion} (.dmg) ↗
+              <Download size={14} />
+              {installingUpdate
+                ? 'Installing & Replacing OpenTerminal.app...'
+                : `1-Click Download & Replace (v${gate.latestVersion || gate.minRequiredVersion})`}
             </button>
             <button
               type="button"
               className="terminal-btn"
-              style={{ padding: '10px 14px', fontSize: 11.5 }}
-              disabled={busy}
+              style={{ padding: '10px 12px', fontSize: 11 }}
+              disabled={installingUpdate}
+              onClick={() => openExternal(targetDownloadUrl)}
+              title="Open .dmg download directly in your browser"
+            >
+              Manual .dmg ↗
+            </button>
+            <button
+              type="button"
+              className="terminal-btn"
+              style={{ padding: '10px 12px', fontSize: 11 }}
+              disabled={busy || installingUpdate}
               onClick={async () => {
                 setBusy(true)
                 try {
@@ -221,8 +323,8 @@ export const GatewayGateOverlay: React.FC<GatewayGateOverlayProps> = ({ gate, on
           </div>
 
           <div className="mono muted" style={{ fontSize: 10, lineHeight: 1.45 }}>
-            Your personal watchlist, layouts, and portfolio are preserved automatically when replacing OpenTerminal.app
-            in Applications.
+            Automatically overwrites <code>/Applications/OpenTerminal.app</code> cleanly (zero duplicates) and
+            relaunches. Your account, API keys, layouts, and portfolio stay preserved.
           </div>
         </div>
       ) : (

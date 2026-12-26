@@ -4,6 +4,7 @@ import {
   Camera,
   CheckCircle2,
   Cloud,
+  Fingerprint,
   KeyRound,
   LogOut,
   RefreshCw,
@@ -91,9 +92,21 @@ export const ProfileAccountWorkspace: React.FC<ProfileAccountWorkspaceProps> = (
   const [firstName, setFirstName] = useState(profile?.first_name || '')
   const [lastName, setLastName] = useState(profile?.last_name || '')
   const [vaultPwd, setVaultPwd] = useState('')
+  const [touchIdPwd, setTouchIdPwd] = useState('')
+  const [bioStatus, setBioStatus] = useState<{
+    supported: boolean
+    touchIdAvailable: boolean
+    encryptionAvailable: boolean
+    hasSavedCredentials: boolean
+    savedEmail: string | null
+  } | null>(null)
   const [busy, setBusy] = useState(false)
   const [banner, setBanner] = useState<{ text: string; isError?: boolean } | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    window.terminalBridge?.biometric?.getStatus().then(setBioStatus).catch(() => {})
+  }, [])
 
   useEffect(() => {
     if (profile) {
@@ -194,6 +207,10 @@ export const ProfileAccountWorkspace: React.FC<ProfileAccountWorkspaceProps> = (
       })
       setVaultPwd('')
       if (res.profile) onProfileChanged(res.profile)
+      if (profile?.email && bioStatus?.supported && window.terminalBridge?.biometric) {
+        const nextBio = await window.terminalBridge.biometric.saveCredentials(profile.email, vaultPwd).catch(() => null)
+        if (nextBio) setBioStatus(nextBio)
+      }
       setBanner({
         text: `Encrypted & synced ${res.uploadedKeysCount} API keys, your workspace layouts, and your portfolio to the cloud!`
       })
@@ -218,6 +235,48 @@ export const ProfileAccountWorkspace: React.FC<ProfileAccountWorkspaceProps> = (
       })
     } catch (err) {
       setBanner({ text: err instanceof Error ? err.message : 'Cloud sync failed', isError: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleEnableTouchId = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!profile?.email || !touchIdPwd.trim() || !window.terminalBridge?.biometric) return
+    setBusy(true)
+    setBanner(null)
+    try {
+      // Verify password against Supabase before storing into macOS Keychain
+      await unlockAndSyncVaultWithPassword(touchIdPwd, {
+        exportLocalKeys: async () => (await terminalApi.exportKeysForSync()).keys,
+        applyLocalKeys: async (keys) => terminalApi.updateKeys(keys),
+        getLocalPrefs: () => getCachedPreferences() as Record<string, unknown>,
+        applyLocalPrefs: (prefs) => replaceLocalPreferencesFromCloud(prefs),
+        exportLocalPortfolio: () => terminalApi.exportPortfolioState(),
+        restoreLocalPortfolio: (portfolio) => terminalApi.restorePortfolioState(portfolio)
+      })
+      const nextBio = await window.terminalBridge.biometric.saveCredentials(profile.email, touchIdPwd)
+      setBioStatus(nextBio)
+      setTouchIdPwd('')
+      setBanner({
+        text: nextBio.touchIdAvailable
+          ? 'Touch ID + macOS Keychain Unlock enabled on this Mac!'
+          : 'macOS Keychain Auto-Unlock enabled on this Mac!'
+      })
+    } catch (err) {
+      setBanner({ text: err instanceof Error ? err.message : 'Could not verify password for Touch ID setup', isError: true })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleDisableTouchId = async (): Promise<void> => {
+    if (!window.terminalBridge?.biometric) return
+    setBusy(true)
+    try {
+      const nextBio = await window.terminalBridge.biometric.clear()
+      setBioStatus(nextBio)
+      setBanner({ text: 'Removed saved Touch ID / macOS Keychain credentials from this Mac.' })
     } finally {
       setBusy(false)
     }
@@ -510,6 +569,61 @@ export const ProfileAccountWorkspace: React.FC<ProfileAccountWorkspaceProps> = (
             </button>
           </div>
         </form>
+      )}
+
+      {/* Native macOS Touch ID & Keychain Quick-Unlock Card */}
+      {bioStatus?.supported && signedIn && (
+        <div className="section-card" style={{ padding: 18, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="section-title">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <Fingerprint size={14} style={{ color: '#2ee8a5' }} />
+              MACOS TOUCH ID &amp; KEYCHAIN QUICK-UNLOCK
+            </span>
+            <span className={`badge ${bioStatus.hasSavedCredentials ? 'badge-green' : 'badge-amber'}`} style={{ fontSize: 9.5 }}>
+              {bioStatus.hasSavedCredentials ? '● ENABLED ON THIS MAC' : 'NOT ENABLED'}
+            </span>
+          </div>
+
+          {bioStatus.hasSavedCredentials ? (
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+              <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+                Your account credentials are encrypted natively in <strong>macOS Keychain</strong> (<code>safeStorage</code>).
+                Next time you sign in on this Mac, tap{' '}
+                <strong style={{ color: '#2ee8a5' }}>{bioStatus.touchIdAvailable ? 'Touch ID' : 'Keychain Unlock'}</strong>{' '}
+                instead of typing your password.
+              </div>
+              <button
+                type="button"
+                className="terminal-btn"
+                disabled={busy}
+                style={{ padding: '6px 12px', fontSize: 11, color: '#f87171' }}
+                onClick={handleDisableTouchId}
+              >
+                Disable &amp; Forget Mac
+              </button>
+            </div>
+          ) : (
+            <form onSubmit={handleEnableTouchId} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="muted" style={{ fontSize: 11.5, lineHeight: 1.5 }}>
+                Verify your OpenTerminal password once to store it encrypted inside <strong>macOS Keychain</strong> and
+                enable 1-tap <strong>{bioStatus.touchIdAvailable ? 'Touch ID' : 'Keychain'}</strong> sign-in on this Mac.
+              </div>
+              <div style={{ display: 'flex', gap: 8, maxWidth: 460 }}>
+                <input
+                  className="input-dark"
+                  type="password"
+                  style={{ flex: 1, padding: '7px 10px', fontSize: 12 }}
+                  placeholder="Account password..."
+                  value={touchIdPwd}
+                  onChange={(e) => setTouchIdPwd(e.target.value)}
+                />
+                <button type="submit" className="terminal-btn active" disabled={busy} style={{ padding: '7px 14px', fontSize: 11 }}>
+                  {busy ? 'Enabling...' : bioStatus.touchIdAvailable ? 'Enable Touch ID' : 'Enable Keychain Unlock'}
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
       )}
 
       {/* Cross-Device Cloud Sync Matrix */}

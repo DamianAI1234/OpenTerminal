@@ -237,7 +237,7 @@ export const App: React.FC = () => {
   const gatewayBootedRef = useRef(false)
   const [tapeHidden, setTapeHidden] = useState<boolean>(() => getTickerTapePrefs().hidden)
   const [footerWire, setFooterWire] = useState(
-    'OpenTerminal v2.16 Ready — Cloud Gateway Force-Update Lockout, Business & Credit Cycles & Live SEC Bonds'
+    'OpenTerminal v2.17 Ready — macOS Touch ID Unlock, 1-Click Auto-Updater, Business & Credit Cycles & Live SEC Bonds'
   )
   const cmdInputRef = useRef<HTMLInputElement | null>(null)
 
@@ -399,7 +399,17 @@ export const App: React.FC = () => {
     const unsubAcct = subscribeCloudAccount((prof) => {
       setCloudProfile(prof)
       setCloudSignedIn(Boolean(getStoredSession()))
+      // Immediately re-evaluate forced-update lockout whenever account signs out or switches
+      if (!prof) {
+        void fetchCloudReleasePolicy(false).then((pol) => {
+          if (pol) setCloudRelease(pol)
+        })
+      }
     })
+    const onFocus = (): void => {
+      void verifyGatewayAccess()
+    }
+    window.addEventListener('focus', onFocus)
     void verifyGatewayAccess()
     // Fast boot retry while embedded local Python engine is spinning up
     const bootRetry = window.setInterval(() => {
@@ -409,11 +419,12 @@ export const App: React.FC = () => {
     }, 2_500)
     const policyTimer = window.setInterval(() => {
       void verifyGatewayAccess()
-    }, 120_000)
+    }, 30_000)
     return () => {
       unsubGate()
       unsubConn()
       unsubAcct()
+      window.removeEventListener('focus', onFocus)
       window.clearInterval(bootRetry)
       window.clearInterval(policyTimer)
     }

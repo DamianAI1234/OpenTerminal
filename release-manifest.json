@@ -1,8 +1,8 @@
 {
-  "min_required_version": "2.16.0",
-  "latest_version": "2.16.0",
-  "download_url": "https://github.com/YOUR_GITHUB_USERNAME/open-terminal/releases/latest",
-  "release_notes": "OpenTerminal v2.16.0: Mandatory Free Full Pack API onboarding with 1-click signup links, Business & Credit Cycles (CLI, CFNAI, GDPNow), Live SEC EDGAR Corporate Bonds & OLED Obsidian Redesign.",
+  "min_required_version": "2.17.0",
+  "latest_version": "2.17.0",
+  "download_url": "https://github.com/DamianAI1234/OpenTerminal/releases/latest/download/OpenTerminal-arm64.dmg",
+  "release_notes": "OpenTerminal v2.17.0: Native macOS Touch ID + Keychain Quick-Unlock, 1-Click Auto-Download & Replace Updater, Custom Profile Screen & Business/Credit Cycles.",
   "required_keys": [
     "FRED_API_KEY",
     "FINNHUB_API_KEY",
