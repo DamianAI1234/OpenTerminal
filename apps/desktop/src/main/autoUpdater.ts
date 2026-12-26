@@ -145,10 +145,13 @@ export async function downloadAndReplaceMacApp(
       message: `Replacing ${targetApp} and relaunching OpenTerminal...`
     })
 
-    // Write detached atomic replacement script (copies to .new first via ditto so old app is untouched on error)
+    // Write detached atomic replacement script.
+    // IMPORTANT: Stage inside a hidden `.noindex` directory while preserving the `.app` extension
+    // so macOS Spotlight NEVER crawls into Contents/Frameworks and indexes Electron Helper apps.
     const targetDir = dirname(targetApp)
-    const stagedNew = `${targetApp}.new`
-    const backupOld = `${targetApp}.old`
+    const stageRoot = join(targetDir, `.openterminal-update-${stamp}.noindex`)
+    const stagedNew = join(stageRoot, 'OpenTerminal.app')
+    const backupOld = join(stageRoot, 'OpenTerminal-backup.app')
 
     const scriptBody = `#!/bin/bash
 set -euo pipefail
@@ -156,14 +159,15 @@ OLD_PID="$1"
 MOUNT_DIR="$2"
 SRC_APP="$3"
 TARGET_APP="$4"
-STAGED_NEW="$5"
-BACKUP_OLD="$6"
-DMG_PATH="$7"
-SELF_SCRIPT="$8"
+STAGE_ROOT="$5"
+STAGED_NEW="$6"
+BACKUP_OLD="$7"
+DMG_PATH="$8"
+SELF_SCRIPT="$9"
 
 cleanup() {
   /usr/bin/hdiutil detach "$MOUNT_DIR" -quiet -force >/dev/null 2>&1 || true
-  /bin/rm -rf "$MOUNT_DIR" "$DMG_PATH" "$SELF_SCRIPT" >/dev/null 2>&1 || true
+  /bin/rm -rf "$STAGE_ROOT" "$MOUNT_DIR" "$DMG_PATH" "$SELF_SCRIPT" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -175,15 +179,16 @@ for _ in $(seq 1 50); do
   sleep 0.3
 done
 
-/bin/rm -rf "$STAGED_NEW" "$BACKUP_OLD"
-/bin/mkdir -p "${targetDir.replace(/"/g, '\\"')}"
+/bin/rm -rf "$STAGE_ROOT"
+/bin/mkdir -p "$STAGE_ROOT"
+/usr/bin/touch "$STAGE_ROOT/.metadata_never_index" >/dev/null 2>&1 || true
 /usr/bin/ditto "$SRC_APP" "$STAGED_NEW"
 
 if [ -d "$TARGET_APP" ]; then
   /bin/mv "$TARGET_APP" "$BACKUP_OLD"
 fi
 /bin/mv "$STAGED_NEW" "$TARGET_APP"
-/bin/rm -rf "$BACKUP_OLD"
+/bin/rm -rf "$STAGE_ROOT"
 /usr/bin/xattr -cr "$TARGET_APP" >/dev/null 2>&1 || true
 /usr/bin/touch "$TARGET_APP" >/dev/null 2>&1 || true
 
@@ -199,7 +204,18 @@ sleep 0.4
 
     const child = spawn(
       '/bin/bash',
-      [scriptPath, String(process.pid), mountDir, sourceApp, targetApp, stagedNew, backupOld, dmgPath, scriptPath],
+      [
+        scriptPath,
+        String(process.pid),
+        mountDir,
+        sourceApp,
+        targetApp,
+        stageRoot,
+        stagedNew,
+        backupOld,
+        dmgPath,
+        scriptPath
+      ],
       {
         detached: true,
         stdio: 'ignore'
