@@ -1,8 +1,8 @@
 {
-  "min_required_version": "2.17.0",
-  "latest_version": "2.17.0",
+  "min_required_version": "2.17.1",
+  "latest_version": "2.17.1",
   "download_url": "https://github.com/DamianAI1234/OpenTerminal/releases/latest/download/OpenTerminal-arm64.dmg",
-  "release_notes": "OpenTerminal v2.17.0: Native macOS Touch ID + Keychain Quick-Unlock, 1-Click Auto-Download & Replace Updater, Custom Profile Screen & Business/Credit Cycles.",
+  "release_notes": "OpenTerminal v2.17.1: 185/185 Equities Heatmap Fix (Chrome TLS Yahoo Fast Quotes + 5x Speedup), Auto-Prompt macOS Touch ID, Clean Live Tape & Spotlight-Safe Auto-Updater.",
   "required_keys": [
     "FRED_API_KEY",
     "FINNHUB_API_KEY",

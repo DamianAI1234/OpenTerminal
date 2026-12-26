@@ -249,11 +249,12 @@ export const MarketTreemapHeatmap: React.FC<MarketTreemapHeatmapProps> = ({
       .finally(() => setLoading(false))
   }
 
-  // Fetch active micro-tab snapshot if not cached yet
+  // Fetch active micro-tab snapshot if not cached yet (or if a prior transient error returned 0 items)
   useEffect(() => {
     setZoomedGroup(null)
-    if (!payloadByCategory[prefs.category]) {
-      loadCategory(prefs.category, false)
+    const cached = payloadByCategory[prefs.category]
+    if (!cached || cached.items.length === 0) {
+      loadCategory(prefs.category, Boolean(cached && cached.items.length === 0))
     }
   }, [prefs.category])
 
@@ -907,12 +908,28 @@ export const MarketTreemapHeatmap: React.FC<MarketTreemapHeatmapProps> = ({
               position: 'absolute',
               inset: 0,
               display: 'flex',
+              flexDirection: 'column',
               alignItems: 'center',
               justifyContent: 'center',
+              gap: 8,
               fontSize: 11
             }}
           >
-            No matching instruments for current currency/search filter.
+            <span>
+              {activePayload && activePayload.items.length === 0
+                ? `No live ${HEATMAP_MICRO_TABS.find((t) => t.id === prefs.category)?.label || prefs.category} quotes loaded yet.`
+                : 'No matching instruments for current currency/search filter.'}
+            </span>
+            {activePayload && activePayload.items.length === 0 && (
+              <button
+                type="button"
+                className="terminal-btn active"
+                style={{ fontSize: 10.5, padding: '4px 12px' }}
+                onClick={() => loadCategory(prefs.category, true)}
+              >
+                ↻ Retry Live Sync
+              </button>
+            )}
           </div>
         ) : (
           treemapCanvasNodes

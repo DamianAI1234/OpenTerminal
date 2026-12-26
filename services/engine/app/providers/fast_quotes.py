@@ -18,6 +18,11 @@ import requests
 import yfinance as yf
 from requests.adapters import HTTPAdapter
 
+try:
+    from curl_cffi import requests as cf_requests
+except Exception:  # pragma: no cover - fallback when curl_cffi is unavailable
+    cf_requests = None
+
 _YAHOO_CHART_HOSTS = (
     "https://query1.finance.yahoo.com/v8/finance/chart",
     "https://query2.finance.yahoo.com/v8/finance/chart",
@@ -179,32 +184,50 @@ def _extract_from_yf_frame(sym: str, sub: pd.DataFrame) -> dict[str, Any] | None
 
 
 class FastQuoteClient:
-    """Shared cross-workspace fast quote fetcher using keep-alive HTTP pools + 90s RAM symbol cache."""
+    """Shared cross-workspace fast quote fetcher using Chrome-impersonated keep-alive HTTP pools + 90s RAM symbol cache."""
 
-    def __init__(self, cache_ttl_sec: float = 90.0, max_workers: int = 24) -> None:
+    def __init__(self, cache_ttl_sec: float = 90.0, max_workers: int = 16) -> None:
         self.cache_ttl_sec = cache_ttl_sec
         self.max_workers = max_workers
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._tls = threading.local()
 
-        self._session = requests.Session()
-        self._session.headers.update(_BROWSER_HEADERS)
+        self._fallback_session = requests.Session()
+        self._fallback_session.headers.update(_BROWSER_HEADERS)
         adapter = HTTPAdapter(pool_connections=40, pool_maxsize=40, max_retries=0)
-        self._session.mount("https://", adapter)
-        self._session.mount("http://", adapter)
+        self._fallback_session.mount("https://", adapter)
+        self._fallback_session.mount("http://", adapter)
+
+    def _get_thread_session(self) -> Any:
+        sess = getattr(self._tls, "session", None)
+        if sess is not None:
+            return sess
+        if cf_requests is not None:
+            try:
+                sess = cf_requests.Session(impersonate="chrome")
+                self._tls.session = sess
+                return sess
+            except Exception:
+                pass
+        self._tls.session = self._fallback_session
+        return self._fallback_session
 
     def _fetch_single_v8(self, sym: str, range_str: str = "1mo") -> dict[str, Any] | None:
         enc = url_quote(sym, safe="")
         params = {"range": range_str, "interval": "1d", "includePrePost": "false"}
-        for host in _YAHOO_CHART_HOSTS:
+        sess = self._get_thread_session()
+        for idx, host in enumerate(_YAHOO_CHART_HOSTS):
             try:
-                resp = self._session.get(f"{host}/{enc}", params=params, timeout=5.5)
+                resp = sess.get(f"{host}/{enc}", params=params, timeout=6.0)
                 if resp.status_code == 200:
                     parsed = _parse_chart_json(sym, resp.json())
                     if parsed:
                         return parsed
                 elif resp.status_code in (400, 404):
                     return None
+                elif resp.status_code == 429 and idx == 0:
+                    time.sleep(0.25)
             except Exception:
                 continue
         return None
@@ -250,35 +273,38 @@ class FastQuoteClient:
             else:
                 still_missing.append(sym)
 
-        # Stage 2: Automatic yfinance fallback ONLY for symbols that failed direct v8 fetch
-        if fallback_yf and still_missing and len(still_missing) <= 120:
-            try:
-                raw = yf.download(
-                    tickers=still_missing,
-                    period=range_str,
-                    interval="1d",
-                    group_by="ticker",
-                    auto_adjust=True,
-                    progress=False,
-                    threads=True,
-                    timeout=10,
-                )
-                if raw is not None and not raw.empty:
-                    for sym in still_missing:
-                        try:
-                            if isinstance(raw.columns, pd.MultiIndex):
-                                if sym not in raw.columns.get_level_values(0):
-                                    continue
-                                sub = raw[sym].dropna(subset=["Close"])
-                            else:
-                                sub = raw.dropna(subset=["Close"])
-                        except Exception:
-                            continue
-                        item = _extract_from_yf_frame(sym, sub)
-                        if item:
-                            fetched[sym] = item
-            except Exception:
-                pass
+        # Stage 2: Automatic chunked yfinance fallback for any symbols that failed direct v8 fetch (no hard 120-symbol drop!)
+        if fallback_yf and still_missing:
+            chunk_size = 80
+            for start in range(0, len(still_missing), chunk_size):
+                chunk = still_missing[start : start + chunk_size]
+                try:
+                    raw = yf.download(
+                        tickers=chunk,
+                        period=range_str,
+                        interval="1d",
+                        group_by="ticker",
+                        auto_adjust=True,
+                        progress=False,
+                        threads=True,
+                        timeout=15,
+                    )
+                    if raw is not None and not raw.empty:
+                        for sym in chunk:
+                            try:
+                                if isinstance(raw.columns, pd.MultiIndex):
+                                    if sym not in raw.columns.get_level_values(0):
+                                        continue
+                                    sub = raw[sym].dropna(subset=["Close"])
+                                else:
+                                    sub = raw.dropna(subset=["Close"])
+                            except Exception:
+                                continue
+                            item = _extract_from_yf_frame(sym, sub)
+                            if item:
+                                fetched[sym] = item
+                except Exception:
+                    continue
 
         if fetched:
             ts_done = time.monotonic()
@@ -304,4 +330,4 @@ class FastQuoteClient:
 
 
 # Shared singleton quote pool across Markets Overview, Ticker Tape, Watchlist, Heatmaps & Portfolio
-SHARED_FAST_QUOTES = FastQuoteClient(cache_ttl_sec=90.0, max_workers=24)
+SHARED_FAST_QUOTES = FastQuoteClient(cache_ttl_sec=90.0, max_workers=16)

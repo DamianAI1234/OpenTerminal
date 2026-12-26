@@ -73,7 +73,7 @@ HEATMAP_CATEGORIES: dict[str, dict[str, Any]] = {
             ("SCHW", "SCHW", "Charles Schwab", "Finance", "USD", 140.0, ""),
             ("PGR", "PGR", "Progressive Corp.", "Finance", "USD", 148.0, ""),
             ("CB", "CB", "Chubb Ltd.", "Finance", "USD", 115.0, ""),
-            ("MMC", "MMC", "Marsh & McLennan", "Finance", "USD", 112.0, ""),
+            ("MRSH", "MRSH", "Marsh & McLennan", "Finance", "USD", 112.0, ""),
             ("PYPL", "PYPL", "PayPal Holdings", "Finance", "USD", 86.0, ""),
             ("COIN", "COIN", "Coinbase Global", "Finance", "USD", 72.0, ""),
             # Health Technology & Services
@@ -490,7 +490,7 @@ HEATMAP_CATEGORIES: dict[str, dict[str, Any]] = {
             ("PL=F", "PL", "NYMEX Platinum Futures", "Metals", "USD", 22.0, "Pt"),
             ("PA=F", "PA", "NYMEX Palladium Futures", "Metals", "USD", 18.0, "Pd"),
             # Currencies / FX
-            ("DX=F", "DX", "US Dollar Index Futures", "Currencies / FX", "USD", 65.0, "DXY"),
+            ("DX-Y.NYB", "DXY", "US Dollar Index Futures", "Currencies / FX", "USD", 65.0, "DXY"),
             ("6E=F", "6E", "CME Euro FX Futures", "Currencies / FX", "USD", 58.0, "EUR"),
             ("6J=F", "6J", "CME Japanese Yen Fut", "Currencies / FX", "USD", 46.0, "JPY"),
             ("6B=F", "6B", "CME British Pound Fut", "Currencies / FX", "USD", 40.0, "GBP"),
@@ -514,7 +514,7 @@ HEATMAP_CATEGORIES: dict[str, dict[str, Any]] = {
             # Equity Index (CAD)
             ("^GSPTSE", "TSX", "S&P/TSX Comp (SXF Bench)", "Equity Index", "CAD", 58.0, "TSX"),
             ("XIU.TO", "SXF/XIU", "TSX 60 Futures Proxy", "Equity Index", "CAD", 45.0, "SXF"),
-            ("HXU.TO", "HXU", "TSX 60 2x Futures Swap", "Equity Index", "CAD", 24.0, "2xTSX"),
+            ("HXT.TO", "HXT", "TSX 60 Total Return Swap", "Equity Index", "CAD", 24.0, "TSX60"),
             # Interest Rates (CAD)
             ("ZFL.TO", "CGB/ZFL", "GoC Long Bond Fut Proxy", "Interest Rates", "CAD", 42.0, "CGB"),
             ("ZFM.TO", "CGF/ZFM", "GoC 5Y Bond Fut Proxy", "Interest Rates", "CAD", 32.0, "CGF"),
@@ -622,6 +622,9 @@ class MarketHeatmapProvider:
                     **q,
                 }
             )
+
+        if not items:
+            raise RuntimeError(f"Live quote provider returned 0 instruments for {cat_key} heatmap.")
 
         usd_count = sum(1 for x in items if x["currency"] == "USD")
         cad_count = sum(1 for x in items if x["currency"] == "CAD")

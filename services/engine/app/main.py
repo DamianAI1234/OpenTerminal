@@ -140,7 +140,7 @@ def get_ctx() -> EngineContext:
     return ctx
 
 
-ENGINE_VERSION = "2.17.0"
+ENGINE_VERSION = "2.17.1"
 
 
 def _prewarm_core_workloads() -> None:
@@ -154,7 +154,7 @@ def _prewarm_core_workloads() -> None:
 
     # Stage 2: Parallel background prewarm across primary tabs so clicking Heatmap/Movers/Macro/Credit/Options/Portfolio is instant
     jobs = [
-        lambda: c.cache.get_or_compute("markets:heatmap:v1:EQUITIES", 240, lambda: c.heatmap.get_category_heatmap("EQUITIES")),
+        lambda: c.cache.get_or_compute("markets:heatmap:v2:EQUITIES", 240, lambda: c.heatmap.get_category_heatmap("EQUITIES")),
         lambda: c.cache.get_or_compute("markets:movers:v1:ALL:MID_LARGE:25", 180, lambda: c.movers.get_whole_market_movers("ALL", "MID_LARGE", 25)),
         lambda: c.cache.get_or_compute("rates_credit:overview", 1800, lambda: _build_rates_credit_payload(c)),
         lambda: c.cache.get_or_compute("macro:fomc:1.00:2.00:4.20", 1800, lambda: _build_fomc_payload(c, 1.0, 2.0, 4.2)),
@@ -612,12 +612,20 @@ def get_markets_heatmap(
     cat = category.strip().upper()
     if cat not in HEATMAP_CATEGORIES:
         cat = "EQUITIES"
-    return c.cache.get_or_compute(
-        f"markets:heatmap:v1:{cat}",
+    res = c.cache.get_or_compute(
+        f"markets:heatmap:v2:{cat}",
         ttl_sec=240,
         producer=lambda: c.heatmap.get_category_heatmap(cat, force=force),
         force=force,
     )
+    if not res.get("items") and not force:
+        res = c.cache.get_or_compute(
+            f"markets:heatmap:v2:{cat}",
+            ttl_sec=240,
+            producer=lambda: c.heatmap.get_category_heatmap(cat, force=True),
+            force=True,
+        )
+    return res
 
 
 @app.get("/api/markets/movers")

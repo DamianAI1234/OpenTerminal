@@ -3,7 +3,7 @@ import { existsSync } from 'fs'
 import { dirname, resolve } from 'path'
 
 const ENGINE_URL = 'http://127.0.0.1:8765'
-const EXPECTED_ENGINE_VERSION = '2.17.0'
+const EXPECTED_ENGINE_VERSION = '2.17.1'
 
 async function inspectEngineHealth(): Promise<{ online: boolean; version: string | null }> {
   try {
