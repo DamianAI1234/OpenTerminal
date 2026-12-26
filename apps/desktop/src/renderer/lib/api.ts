@@ -1445,11 +1445,21 @@ export const terminalApi = {
       month_label: string
       start_date: string
       end_date: string
+      grid_start?: string
+      grid_end?: string
       source: string
+      sources_used?: string[]
       sp500_universe_size: number
       total_events: number
+      grid_total_events?: number
       bmo_count: number
       amc_count: number
+      beat_count?: number
+      miss_count?: number
+      met_count?: number
+      upcoming_count?: number
+      us_count?: number
+      ca_count?: number
       busiest_date: string | null
       busiest_count: number
       sectors: string[]
@@ -1457,32 +1467,50 @@ export const terminalApi = {
         string,
         Array<{
           symbol: string
+          display_symbol?: string
+          us_symbol?: string
           name: string
           sector: string
+          country?: 'US' | 'CA'
+          is_sp500?: boolean
           date: string
           time: 'BMO' | 'AMC' | 'TBD'
+          outcome?: 'BEAT' | 'MISS' | 'MET' | 'UPCOMING'
           eps_estimate: number | null
           eps_actual: number | null
+          eps_surprise_pct?: number | null
           revenue_estimate_m: number | null
+          revenue_actual_m?: number | null
+          market_cap_b?: number | null
           fiscal_quarter: string
+          source?: string
           logo_url: string
           logo_fallback_url: string
         }>
       >
       events: Array<{
         symbol: string
+        display_symbol?: string
+        us_symbol?: string
         name: string
         sector: string
+        country?: 'US' | 'CA'
+        is_sp500?: boolean
         date: string
         time: 'BMO' | 'AMC' | 'TBD'
+        outcome?: 'BEAT' | 'MISS' | 'MET' | 'UPCOMING'
         eps_estimate: number | null
         eps_actual: number | null
+        eps_surprise_pct?: number | null
         revenue_estimate_m: number | null
+        revenue_actual_m?: number | null
+        market_cap_b?: number | null
         fiscal_quarter: string
+        source?: string
         logo_url: string
         logo_fallback_url: string
       }>
-    }>(`/api/earnings/sp500-calendar?${qs.toString()}`, undefined, 300_000, 24_000)
+    }>(`/api/earnings/sp500-calendar?${qs.toString()}`, undefined, 300_000, 28_000)
   },
 
   getMaDesk: () =>

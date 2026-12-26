@@ -6,15 +6,74 @@ import calendar
 import csv
 import io
 import math
+import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 from typing import Any
 
 import requests
+import yfinance as yf
+
+try:
+    from curl_cffi import requests as cf_requests
+except Exception:  # pragma: no cover
+    cf_requests = None
 
 from app.config import get_settings
 from app.db.warehouse import WarehouseManager
+
+# Major Canadian dual-listed companies reported under US ticker on Nasdaq/Zacks -> map cleanly to TSX ticker
+CA_DUAL_LISTED: dict[str, tuple[str, str, str, float]] = {
+    "RY": ("RY.TO", "Royal Bank of Canada", "Financials", 185.0),
+    "SHOP": ("SHOP.TO", "Shopify Inc.", "Information Technology", 145.0),
+    "TD": ("TD.TO", "Toronto-Dominion Bank", "Financials", 125.0),
+    "BMO": ("BMO.TO", "Bank of Montreal", "Financials", 102.0),
+    "ENB": ("ENB.TO", "Enbridge Inc.", "Energy", 98.0),
+    "BNS": ("BNS.TO", "Bank of Nova Scotia", "Financials", 97.0),
+    "BN": ("BN.TO", "Brookfield Corp.", "Financials", 95.0),
+    "BAM": ("BAM.TO", "Brookfield Asset Mgmt", "Financials", 88.0),
+    "CNQ": ("CNQ.TO", "Canadian Natural Resources", "Energy", 78.0),
+    "TRI": ("TRI.TO", "Thomson Reuters Corp.", "Industrials", 76.0),
+    "CP": ("CP.TO", "Canadian Pacific Kansas City", "Industrials", 75.0),
+    "CNI": ("CNR.TO", "Canadian National Railway", "Industrials", 72.0),
+    "CM": ("CM.TO", "CIBC", "Financials", 68.0),
+    "MFC": ("MFC.TO", "Manulife Financial", "Financials", 58.0),
+    "SU": ("SU.TO", "Suncor Energy Inc.", "Energy", 52.0),
+    "TRP": ("TRP.TO", "TC Energy Corp.", "Energy", 50.0),
+    "AEM": ("AEM.TO", "Agnico Eagle Mines", "Materials", 48.0),
+    "WCN": ("WCN.TO", "Waste Connections", "Industrials", 48.0),
+    "IMO": ("IMO.TO", "Imperial Oil Ltd.", "Energy", 39.0),
+    "SLF": ("SLF.TO", "Sun Life Financial", "Financials", 36.0),
+    "WPM": ("WPM.TO", "Wheaton Precious Metals", "Materials", 32.0),
+    "CVE": ("CVE.TO", "Cenovus Energy", "Energy", 32.0),
+    "QSR": ("QSR.TO", "Restaurant Brands Intl.", "Consumer Discretionary", 31.0),
+    "BCE": ("BCE.TO", "BCE Inc.", "Communication Services", 28.0),
+    "FNV": ("FNV.TO", "Franco-Nevada Corp.", "Materials", 28.0),
+    "NTR": ("NTR.TO", "Nutrien Ltd.", "Materials", 26.0),
+    "CCJ": ("CCO.TO", "Cameco Corp.", "Energy", 26.0),
+    "GIB": ("GIB-A.TO", "CGI Inc.", "Information Technology", 26.0),
+    "TU": ("T.TO", "TELUS Corp.", "Communication Services", 24.0),
+    "RCI": ("RCI-B.TO", "Rogers Communications", "Communication Services", 20.0),
+    "TFII": ("TFII.TO", "TFI International", "Industrials", 12.0),
+    "STN": ("STN.TO", "Stantec Inc.", "Industrials", 10.0),
+}
+
+# TSX-only Canadian leaders (not US dual-listed on NYSE/Nasdaq) fetched once per 24h via Yahoo Finance
+CA_TSX_ONLY_LEADERS: dict[str, tuple[str, str, float]] = {
+    "CSU.TO": ("Constellation Software", "Information Technology", 72.0),
+    "ATD.TO": ("Alimentation Couche-Tard", "Consumer Staples", 58.0),
+    "L.TO": ("Loblaw Companies", "Consumer Staples", 42.0),
+    "NA.TO": ("National Bank of Canada", "Financials", 38.0),
+    "IFC.TO": ("Intact Financial", "Financials", 36.0),
+    "FFH.TO": ("Fairfax Financial", "Financials", 35.0),
+    "GWO.TO": ("Great-West Lifeco", "Financials", 34.0),
+    "DOL.TO": ("Dollarama Inc.", "Consumer Discretionary", 33.0),
+    "POW.TO": ("Power Corp. of Canada", "Financials", 24.0),
+    "WSP.TO": ("WSP Global Inc.", "Industrials", 24.0),
+    "FTS.TO": ("Fortis Inc.", "Utilities", 23.0),
+    "MRU.TO": ("Metro Inc.", "Consumer Staples", 16.0),
+}
 
 
 # Built-in core S&P 500 constituent fallback (used only if live Wikipedia & FMP constituent fetches fail)
@@ -168,7 +227,61 @@ class _WikiTableParser(HTMLParser):
 
 
 def _norm_ticker(raw: str) -> str:
-    return raw.strip().upper().replace(".", "-")
+    clean = raw.strip().upper()
+    if clean.endswith(".TO"):
+        return clean[:-3].replace(".", "-") + ".TO"
+    return clean.replace(".", "-")
+
+
+def _parse_market_cap_b(val: Any) -> float | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        f = float(val)
+        if not math.isfinite(f) or f <= 0:
+            return None
+        return round(f / 1e9, 4)
+    s = str(val).strip().replace("$", "").replace(",", "")
+    if not s or s.upper() in ("N/A", "NONE", "--", "-"):
+        return None
+    try:
+        f = float(s)
+        if not math.isfinite(f) or f <= 0:
+            return None
+        return round(f / 1e9, 4)
+    except Exception:
+        return None
+
+
+def _compute_outcome(
+    eps_est: float | None,
+    eps_act: float | None,
+    surprise_pct: float | None = None,
+) -> str:
+    if eps_act is None:
+        return "UPCOMING"
+    if eps_est is not None:
+        diff = eps_act - eps_est
+        if abs(diff) <= 0.0049:
+            return "MET"
+        return "BEAT" if diff > 0 else "MISS"
+    if surprise_pct is not None:
+        if abs(surprise_pct) < 0.05:
+            return "MET"
+        return "BEAT" if surprise_pct > 0 else "MISS"
+    return "UPCOMING"
+
+
+def _compute_surprise_pct(
+    eps_est: float | None,
+    eps_act: float | None,
+    raw_surprise: float | None = None,
+) -> float | None:
+    if raw_surprise is not None and math.isfinite(raw_surprise):
+        return round(raw_surprise, 2)
+    if eps_act is not None and eps_est is not None and abs(eps_est) > 1e-6:
+        return round(((eps_act - eps_est) / abs(eps_est)) * 100.0, 2)
+    return None
 
 
 def _parse_float(val: Any) -> float | None:
@@ -221,7 +334,7 @@ def parse_sp500_wikipedia_html(html_text: str) -> dict[str, dict[str, str]]:
 
 
 class Sp500EarningsCalendarProvider:
-    """Fetches & filters monthly corporate earnings strictly to S&P 500 constituents with logos & timing."""
+    """Multi-source North American (US S&P 500 + Major Growth + Canadian TSX) Earnings Calendar Provider."""
 
     def __init__(self, warehouse: WarehouseManager) -> None:
         self.warehouse = warehouse
@@ -235,7 +348,22 @@ class Sp500EarningsCalendarProvider:
                 "Accept": "application/json, text/html;q=0.9, */*;q=0.8",
             }
         )
+        self._tls = threading.local()
         self._sp500_mem: dict[str, dict[str, str]] | None = None
+
+    def _get_cf_session(self) -> Any:
+        sess = getattr(self._tls, "cf_session", None)
+        if sess is not None:
+            return sess
+        if cf_requests is not None:
+            try:
+                sess = cf_requests.Session(impersonate="chrome")
+                self._tls.cf_session = sess
+                return sess
+            except Exception:
+                pass
+        self._tls.cf_session = self.http
+        return self.http
 
     def get_sp500_constituents(self) -> dict[str, dict[str, str]]:
         if self._sp500_mem and len(self._sp500_mem) >= 400:
@@ -303,30 +431,94 @@ class Sp500EarningsCalendarProvider:
         eps_est: float | None = None,
         eps_act: float | None = None,
         rev_est_m: float | None = None,
+        rev_act_m: float | None = None,
         fiscal_q: str = "",
         raw_name: str = "",
+        market_cap_b: float | None = None,
+        surprise_pct: float | None = None,
+        source: str = "NASDAQ",
+        allow_major: bool = False,
     ) -> dict[str, Any] | None:
         sym = _norm_ticker(raw_sym)
-        meta = sp500_map.get(sym)
-        if not meta:
+        if not sym or len(sym) > 10:
             return None
-        logo_sym = sym.replace("-", ".")
+
+        meta = sp500_map.get(sym)
+        is_sp500 = meta is not None
+        ca_dual = CA_DUAL_LISTED.get(sym)
+        ca_tsx_only = CA_TSX_ONLY_LEADERS.get(sym)
+
+        country = "US"
+        display_symbol = sym
+        us_symbol = sym
+        name = (meta["name"] if meta else "") or raw_name or sym
+        sector = (meta["sector"] if meta else "") or "Other"
+        mcap_b = market_cap_b
+
+        if ca_dual:
+            tsx_sym, ca_name, ca_sec, ca_mcap = ca_dual
+            country = "CA"
+            display_symbol = tsx_sym
+            sym = tsx_sym
+            name = ca_name
+            sector = ca_sec
+            if mcap_b is None:
+                mcap_b = ca_mcap
+        elif ca_tsx_only:
+            ca_name, ca_sec, ca_mcap = ca_tsx_only
+            country = "CA"
+            display_symbol = sym
+            name = ca_name
+            sector = ca_sec
+            if mcap_b is None:
+                mcap_b = ca_mcap
+        elif not is_sp500:
+            if not allow_major:
+                return None
+            # Keep meaningful North American mid/large-cap companies ($2B+ market cap) and skip microcap noise
+            if mcap_b is None or mcap_b < 2.0:
+                return None
+            if sym.endswith(".TO"):
+                country = "CA"
+
+        # Build crisp logo URLs (FMP uses US/base symbol; Parqet supports both US & .TO symbols)
+        logo_base = us_symbol.replace("-", ".")
+        if sym.endswith(".TO") and not ca_dual:
+            base_ca = sym[:-3].replace("-", ".")
+            logo_url = f"https://assets.parqet.com/logos/symbol/{sym}?format=png"
+            logo_fb = f"https://financialmodelingprep.com/image-stock/{base_ca}.png"
+        else:
+            logo_url = f"https://financialmodelingprep.com/image-stock/{logo_base}.png"
+            logo_fb = f"https://assets.parqet.com/logos/symbol/{sym}?format=png"
+
+        calc_surprise = _compute_surprise_pct(eps_est, eps_act, surprise_pct)
+        outcome = _compute_outcome(eps_est, eps_act, calc_surprise)
+
         return {
             "symbol": sym,
-            "name": meta["name"] or raw_name or sym,
-            "sector": meta["sector"],
+            "display_symbol": display_symbol,
+            "us_symbol": us_symbol,
+            "name": name,
+            "sector": sector,
+            "country": country,
+            "is_sp500": is_sp500,
             "date": report_date[:10],
             "time": _normalize_timing(timing),
+            "outcome": outcome,
             "eps_estimate": eps_est,
             "eps_actual": eps_act,
+            "eps_surprise_pct": calc_surprise,
             "revenue_estimate_m": round(rev_est_m, 1) if rev_est_m is not None else None,
+            "revenue_actual_m": round(rev_act_m, 1) if rev_act_m is not None else None,
+            "market_cap_b": round(mcap_b, 2) if mcap_b is not None else None,
             "fiscal_quarter": fiscal_q,
-            "logo_url": f"https://financialmodelingprep.com/image-stock/{logo_sym}.png",
-            "logo_fallback_url": f"https://assets.parqet.com/logos/symbol/{sym}?format=png",
+            "source": source,
+            "logo_url": logo_url,
+            "logo_fallback_url": logo_fb,
         }
 
     def _fetch_from_fmp(
-        self, start_iso: str, end_iso: str, api_key: str, sp500_map: dict[str, dict[str, str]]
+        self, start_iso: str, end_iso: str, api_key: str, sp500_map: dict[str, dict[str, str]], allow_major: bool = True
     ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         try:
@@ -341,6 +533,7 @@ class Sp500EarningsCalendarProvider:
                     if not (start_iso <= dt <= end_iso):
                         continue
                     rev_raw = _parse_float(r.get("revenueEstimated"))
+                    rev_act_raw = _parse_float(r.get("revenueActual"))
                     ev = self._enrich_event(
                         raw_sym=str(r.get("symbol") or ""),
                         report_date=dt,
@@ -349,7 +542,10 @@ class Sp500EarningsCalendarProvider:
                         eps_est=_parse_float(r.get("epsEstimated")),
                         eps_act=_parse_float(r.get("epsActual")),
                         rev_est_m=(rev_raw / 1e6) if (rev_raw is not None and abs(rev_raw) > 1e5) else rev_raw,
+                        rev_act_m=(rev_act_raw / 1e6) if (rev_act_raw is not None and abs(rev_act_raw) > 1e5) else rev_act_raw,
                         fiscal_q=str(r.get("fiscalDateEnding") or ""),
+                        source="FMP",
+                        allow_major=allow_major,
                     )
                     if ev:
                         out.append(ev)
@@ -358,7 +554,7 @@ class Sp500EarningsCalendarProvider:
         return out
 
     def _fetch_from_finnhub(
-        self, start_iso: str, end_iso: str, api_key: str, sp500_map: dict[str, dict[str, str]]
+        self, start_iso: str, end_iso: str, api_key: str, sp500_map: dict[str, dict[str, str]], allow_major: bool = False
     ) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         try:
@@ -373,6 +569,7 @@ class Sp500EarningsCalendarProvider:
                     if not (start_iso <= dt <= end_iso):
                         continue
                     rev_raw = _parse_float(r.get("revenueEstimate"))
+                    rev_act_raw = _parse_float(r.get("revenueActual"))
                     q_lbl = f"Q{r.get('quarter')} {r.get('year')}" if r.get("quarter") and r.get("year") else ""
                     ev = self._enrich_event(
                         raw_sym=str(r.get("symbol") or ""),
@@ -382,13 +579,35 @@ class Sp500EarningsCalendarProvider:
                         eps_est=_parse_float(r.get("epsEstimate")),
                         eps_act=_parse_float(r.get("epsActual")),
                         rev_est_m=(rev_raw / 1e6) if (rev_raw is not None and abs(rev_raw) > 1e5) else rev_raw,
+                        rev_act_m=(rev_act_raw / 1e6) if (rev_act_raw is not None and abs(rev_act_raw) > 1e5) else rev_act_raw,
                         fiscal_q=q_lbl,
+                        source="FINNHUB",
+                        allow_major=allow_major,
                     )
                     if ev:
                         out.append(ev)
         except Exception:
             pass
         return out
+
+    def _fetch_finnhub_raw_index(self, start_iso: str, end_iso: str, api_key: str) -> dict[str, list[dict[str, Any]]]:
+        """Raw Finnhub rows indexed by normalized US symbol (used to enrich Nasdaq/FMP events with BMO/AMC & revenue)."""
+        idx: dict[str, list[dict[str, Any]]] = {}
+        try:
+            resp = self.http.get(
+                "https://finnhub.io/api/v1/calendar/earnings",
+                params={"from": start_iso, "to": end_iso, "token": api_key},
+                timeout=8,
+            )
+            if resp.ok:
+                for r in resp.json().get("earningsCalendar", []):
+                    sym = _norm_ticker(str(r.get("symbol") or ""))
+                    if not sym:
+                        continue
+                    idx.setdefault(sym, []).append(r)
+        except Exception:
+            pass
+        return idx
 
     def _fetch_from_alpha_vantage(
         self, start_iso: str, end_iso: str, api_key: str, sp500_map: dict[str, dict[str, str]]
@@ -414,6 +633,8 @@ class Sp500EarningsCalendarProvider:
                         eps_est=_parse_float(r.get("estimate")),
                         fiscal_q=str(r.get("fiscalDateEnding") or ""),
                         raw_name=str(r.get("name") or ""),
+                        source="ALPHA_VANTAGE",
+                        allow_major=False,
                     )
                     if ev:
                         out.append(ev)
@@ -421,38 +642,36 @@ class Sp500EarningsCalendarProvider:
             pass
         return out
 
-    def _fetch_from_nasdaq_public(
-        self, year: int, month: int, sp500_map: dict[str, dict[str, str]]
+    def _fetch_from_nasdaq_range(
+        self, start_d: date, end_d: date, sp500_map: dict[str, dict[str, str]]
     ) -> list[dict[str, Any]]:
-        """Zero-key public Nasdaq daily earnings calendar fetched concurrently across all weekdays of the month."""
-        _, num_days = calendar.monthrange(year, month)
-        weekdays = [
-            date(year, month, d).isoformat()
-            for d in range(1, num_days + 1)
-            if date(year, month, d).weekday() < 5
-        ]
+        """Zacks-backed official Nasdaq daily earnings calendar fetched concurrently via curl_cffi Chrome TLS."""
+        weekdays: list[str] = []
+        cur = start_d
+        while cur <= end_d:
+            if cur.weekday() < 5:
+                weekdays.append(cur.isoformat())
+            cur += timedelta(days=1)
 
         def _fetch_day(day_iso: str) -> list[dict[str, Any]]:
             day_events: list[dict[str, Any]] = []
             try:
-                resp = requests.get(
+                sess = self._get_cf_session()
+                resp = sess.get(
                     "https://api.nasdaq.com/api/calendar/earnings",
                     params={"date": day_iso},
                     headers={
-                        "User-Agent": (
-                            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                        ),
                         "Accept": "application/json, text/plain, */*",
                         "Origin": "https://www.nasdaq.com",
                         "Referer": "https://www.nasdaq.com/",
                     },
-                    timeout=5,
+                    timeout=7,
                 )
-                if not resp.ok:
+                if resp.status_code != 200:
                     return []
                 rows = (resp.json().get("data") or {}).get("rows") or []
                 for r in rows:
+                    mcap_b = _parse_market_cap_b(r.get("marketCap"))
                     ev = self._enrich_event(
                         raw_sym=str(r.get("symbol") or ""),
                         report_date=day_iso,
@@ -462,6 +681,10 @@ class Sp500EarningsCalendarProvider:
                         eps_act=_parse_float(r.get("eps")),
                         fiscal_q=str(r.get("fiscalQuarterEnding") or ""),
                         raw_name=str(r.get("name") or ""),
+                        market_cap_b=mcap_b,
+                        surprise_pct=_parse_float(r.get("surprise")),
+                        source="NASDAQ_ZACKS",
+                        allow_major=True,
                     )
                     if ev:
                         day_events.append(ev)
@@ -470,66 +693,258 @@ class Sp500EarningsCalendarProvider:
             return day_events
 
         collected: list[dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=10) as pool:
             for batch in pool.map(_fetch_day, weekdays):
                 collected.extend(batch)
         return collected
+
+    def _fetch_from_nasdaq_public(
+        self, year: int, month: int, sp500_map: dict[str, dict[str, str]]
+    ) -> list[dict[str, Any]]:
+        _, num_days = calendar.monthrange(year, month)
+        return self._fetch_from_nasdaq_range(date(year, month, 1), date(year, month, num_days), sp500_map)
+
+    def _fetch_tsx_only_events(self, start_iso: str, end_iso: str, sp500_map: dict[str, dict[str, str]]) -> list[dict[str, Any]]:
+        """Fetch earnings schedules for TSX-only Canadian leaders (NA.TO, DOL.TO, CSU.TO, etc.) cached 24h in DuckDB."""
+        cached = self.warehouse.get_snapshot("earnings:tsx_only_schedules_v1")
+        raw_schedules: dict[str, list[dict[str, Any]]] | None = None
+        if cached is not None and cached[1] <= 86400 and isinstance(cached[0], dict):
+            raw_schedules = cached[0]
+
+        if raw_schedules is None:
+            raw_schedules = {}
+
+            def _pull_one(sym: str) -> tuple[str, list[dict[str, Any]]]:
+                rows_out: list[dict[str, Any]] = []
+                try:
+                    df = yf.Ticker(sym).earnings_dates
+                    if df is not None and not df.empty:
+                        for idx, row in df.head(10).iterrows():
+                            dt_str = str(idx)[:10]
+                            if len(dt_str) == 10 and dt_str[4] == "-":
+                                rows_out.append(
+                                    {
+                                        "date": dt_str,
+                                        "eps_est": _parse_float(row.get("EPS Estimate")),
+                                        "eps_act": _parse_float(row.get("Reported EPS")),
+                                        "surprise": _parse_float(row.get("Surprise(%)")),
+                                    }
+                                )
+                except Exception:
+                    pass
+                return sym, rows_out
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                for sym, rows in pool.map(_pull_one, list(CA_TSX_ONLY_LEADERS.keys())):
+                    raw_schedules[sym] = rows
+
+            try:
+                self.warehouse.put_snapshot("earnings:tsx_only_schedules_v1", raw_schedules)
+            except Exception:
+                pass
+
+        out: list[dict[str, Any]] = []
+        for sym, rows in raw_schedules.items():
+            for r in rows:
+                dt = str(r.get("date") or "")[:10]
+                if not (start_iso <= dt <= end_iso):
+                    continue
+                ev = self._enrich_event(
+                    raw_sym=sym,
+                    report_date=dt,
+                    sp500_map=sp500_map,
+                    timing="TBD",
+                    eps_est=r.get("eps_est"),
+                    eps_act=r.get("eps_act"),
+                    surprise_pct=r.get("surprise"),
+                    source="YAHOO_TSX",
+                    allow_major=True,
+                )
+                if ev:
+                    out.append(ev)
+        return out
 
     def get_monthly_sp500_calendar(self, year: int | None = None, month: int | None = None) -> dict[str, Any]:
         today = date.today()
         y = max(1990, min(2100, int(year))) if year is not None else today.year
         m = max(1, min(12, int(month))) if month is not None else today.month
         _, last_day = calendar.monthrange(y, m)
-        start_iso = date(y, m, 1).isoformat()
-        end_iso = date(y, m, last_day).isoformat()
+        first_d = date(y, m, 1)
+        last_d = date(y, m, last_day)
+        start_iso = first_d.isoformat()
+        end_iso = last_d.isoformat()
+
+        # Visible 7-column Sun-Sat grid bounds (so leading/trailing days like Nov 30 on Dec grid show earnings too)
+        lead_sun = (first_d.weekday() + 1) % 7
+        trail_sat = (5 - last_d.weekday()) % 7
+        grid_start_d = first_d - timedelta(days=lead_sun)
+        grid_end_d = last_d + timedelta(days=trail_sat)
+        grid_start_iso = grid_start_d.isoformat()
+        grid_end_iso = grid_end_d.isoformat()
+
+        # Slightly wider Finnhub enrichment window (+/- 4 days) because Finnhub future dates can lag/lead by 1-3 days
+        fh_start_iso = (grid_start_d - timedelta(days=4)).isoformat()
+        fh_end_iso = (grid_end_d + timedelta(days=4)).isoformat()
 
         sp500_map = self.get_sp500_constituents()
         settings = get_settings()
 
-        events: list[dict[str, Any]] = []
-        source_used = "NONE"
+        # Fetch all feeds concurrently for sub-3s consensus accuracy
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            f_nasdaq = pool.submit(self._fetch_from_nasdaq_range, grid_start_d, grid_end_d, sp500_map)
+            f_tsx = pool.submit(self._fetch_tsx_only_events, grid_start_iso, grid_end_iso, sp500_map)
+            f_fmp = (
+                pool.submit(self._fetch_from_fmp, grid_start_iso, grid_end_iso, settings.fmp_api_key, sp500_map, True)
+                if settings.fmp_api_key
+                else None
+            )
+            f_av = (
+                pool.submit(self._fetch_from_alpha_vantage, grid_start_iso, grid_end_iso, settings.alpha_vantage_api_key, sp500_map)
+                if settings.alpha_vantage_api_key
+                else None
+            )
+            f_fh_raw = (
+                pool.submit(self._fetch_finnhub_raw_index, fh_start_iso, fh_end_iso, settings.finnhub_api_key)
+                if settings.finnhub_api_key
+                else None
+            )
 
-        # Priority cascade: fastest single-call APIs (using saved keys) -> zero-key Nasdaq public calendar
-        if settings.finnhub_api_key:
-            events = self._fetch_from_finnhub(start_iso, end_iso, settings.finnhub_api_key, sp500_map)
-            if events:
-                source_used = "FINNHUB_SP500"
+            nasdaq_events = f_nasdaq.result()
+            tsx_events = f_tsx.result()
+            fmp_events = f_fmp.result() if f_fmp else []
+            av_events = f_av.result() if f_av else []
+            fh_raw_index = f_fh_raw.result() if f_fh_raw else {}
 
-        if not events and settings.fmp_api_key:
-            events = self._fetch_from_fmp(start_iso, end_iso, settings.fmp_api_key, sp500_map)
-            if events:
-                source_used = "FMP_SP500"
+        sources_used: list[str] = []
+        if nasdaq_events:
+            sources_used.append("NASDAQ_ZACKS")
+        if tsx_events:
+            sources_used.append("YAHOO_TSX")
+        if fmp_events:
+            sources_used.append("FMP")
+        if av_events:
+            sources_used.append("ALPHA_VANTAGE")
+        if fh_raw_index:
+            sources_used.append("FINNHUB_ENRICH")
 
-        if not events and settings.alpha_vantage_api_key:
-            events = self._fetch_from_alpha_vantage(start_iso, end_iso, settings.alpha_vantage_api_key, sp500_map)
-            if events:
-                source_used = "ALPHA_VANTAGE_SP500"
+        # Authoritative merge by canonical symbol (each company reports at most once in a ~35-day grid window)
+        # Date & EPS priority: Nasdaq (Zacks) > Yahoo TSX-only > FMP > Alpha Vantage > Finnhub fallback
+        merged_by_sym: dict[str, dict[str, Any]] = {}
+        for batch in (nasdaq_events, tsx_events, fmp_events, av_events):
+            for ev in batch:
+                sym = ev["symbol"]
+                existing = merged_by_sym.get(sym)
+                if existing is None:
+                    merged_by_sym[sym] = ev
+                else:
+                    # Fill missing metadata without overwriting higher-priority accurate report date
+                    if existing["time"] == "TBD" and ev["time"] != "TBD":
+                        existing["time"] = ev["time"]
+                    if existing["eps_actual"] is None and ev["eps_actual"] is not None:
+                        existing["eps_actual"] = ev["eps_actual"]
+                    if existing["eps_estimate"] is None and ev["eps_estimate"] is not None:
+                        existing["eps_estimate"] = ev["eps_estimate"]
+                    if existing["revenue_estimate_m"] is None and ev["revenue_estimate_m"] is not None:
+                        existing["revenue_estimate_m"] = ev["revenue_estimate_m"]
+                    if existing["revenue_actual_m"] is None and ev["revenue_actual_m"] is not None:
+                        existing["revenue_actual_m"] = ev["revenue_actual_m"]
+                    if not existing["fiscal_quarter"] and ev["fiscal_quarter"]:
+                        existing["fiscal_quarter"] = ev["fiscal_quarter"]
 
-        if not events:
-            events = self._fetch_from_nasdaq_public(y, m, sp500_map)
-            if events:
-                source_used = "NASDAQ_PUBLIC_SP500"
+        # Enrich merged events with Finnhub timing (BMO/AMC), revenue estimates/actuals, and fiscal quarter
+        # WITHOUT letting Finnhub overwrite Nasdaq/FMP/AV's more accurate report dates
+        for ev in merged_by_sym.values():
+            lookup_sym = ev.get("us_symbol") or ev["symbol"]
+            fh_rows = fh_raw_index.get(lookup_sym) or fh_raw_index.get(ev["symbol"]) or []
+            best_fh: dict[str, Any] | None = None
+            best_gap = 999
+            try:
+                ev_d = date.fromisoformat(ev["date"])
+            except Exception:
+                ev_d = None
+            for r in fh_rows:
+                rdt = str(r.get("date") or "")[:10]
+                if not ev_d or len(rdt) != 10:
+                    continue
+                try:
+                    gap = abs((date.fromisoformat(rdt) - ev_d).days)
+                except Exception:
+                    continue
+                if gap <= 5 and gap < best_gap:
+                    best_gap = gap
+                    best_fh = r
+            if best_fh:
+                fh_time = _normalize_timing(best_fh.get("hour"))
+                if ev["time"] == "TBD" and fh_time != "TBD":
+                    ev["time"] = fh_time
+                rev_est = _parse_float(best_fh.get("revenueEstimate"))
+                if ev["revenue_estimate_m"] is None and rev_est is not None:
+                    ev["revenue_estimate_m"] = round(rev_est / 1e6 if abs(rev_est) > 1e5 else rev_est, 1)
+                rev_act = _parse_float(best_fh.get("revenueActual"))
+                if ev["revenue_actual_m"] is None and rev_act is not None:
+                    ev["revenue_actual_m"] = round(rev_act / 1e6 if abs(rev_act) > 1e5 else rev_act, 1)
+                if not ev["fiscal_quarter"] and best_fh.get("quarter") and best_fh.get("year"):
+                    ev["fiscal_quarter"] = f"Q{best_fh.get('quarter')} {best_fh.get('year')}"
+                if ev["eps_actual"] is None:
+                    fh_act = _parse_float(best_fh.get("epsActual"))
+                    if fh_act is not None:
+                        ev["eps_actual"] = fh_act
+                        if ev["eps_estimate"] is None:
+                            ev["eps_estimate"] = _parse_float(best_fh.get("epsEstimate"))
+                ev["eps_surprise_pct"] = _compute_surprise_pct(
+                    ev["eps_estimate"], ev["eps_actual"], ev.get("eps_surprise_pct")
+                )
+                ev["outcome"] = _compute_outcome(ev["eps_estimate"], ev["eps_actual"], ev["eps_surprise_pct"])
 
-        # Deduplicate by (date, symbol) keeping richest record
-        dedup: dict[tuple[str, str], dict[str, Any]] = {}
-        for ev in events:
-            key = (ev["date"], ev["symbol"])
-            existing = dedup.get(key)
-            if existing is None or (existing["time"] == "TBD" and ev["time"] != "TBD"):
-                dedup[key] = ev
+        # Add Finnhub-only S&P 500 or Canadian dual-listed companies ONLY when missing from Nasdaq, FMP, and AV
+        for fh_sym, rows in fh_raw_index.items():
+            target_key = CA_DUAL_LISTED[fh_sym][0] if fh_sym in CA_DUAL_LISTED else fh_sym
+            if target_key in merged_by_sym:
+                continue
+            for r in rows:
+                dt = str(r.get("date") or "")[:10]
+                if not (grid_start_iso <= dt <= grid_end_iso):
+                    continue
+                rev_est = _parse_float(r.get("revenueEstimate"))
+                rev_act = _parse_float(r.get("revenueActual"))
+                q_lbl = f"Q{r.get('quarter')} {r.get('year')}" if r.get("quarter") and r.get("year") else ""
+                ev = self._enrich_event(
+                    raw_sym=fh_sym,
+                    report_date=dt,
+                    sp500_map=sp500_map,
+                    timing=r.get("hour") or "",
+                    eps_est=_parse_float(r.get("epsEstimate")),
+                    eps_act=_parse_float(r.get("epsActual")),
+                    rev_est_m=(rev_est / 1e6) if (rev_est is not None and abs(rev_est) > 1e5) else rev_est,
+                    rev_act_m=(rev_act / 1e6) if (rev_act is not None and abs(rev_act) > 1e5) else rev_act,
+                    fiscal_q=q_lbl,
+                    source="FINNHUB",
+                    allow_major=False,
+                )
+                if ev:
+                    merged_by_sym[ev["symbol"]] = ev
+                    break
 
-        timing_rank = {"BMO": 0, "AMC": 1, "TBD": 2}
+        # Sort by date ascending, then highest market cap first (putting flagship tickers in the visible top 3 per day!)
         clean_events = sorted(
-            dedup.values(),
-            key=lambda e: (e["date"], timing_rank.get(e["time"], 2), e["symbol"]),
+            merged_by_sym.values(),
+            key=lambda e: (
+                e["date"],
+                -(float(e["market_cap_b"]) if e.get("market_cap_b") is not None else (50.0 if e.get("is_sp500") else 0.0)),
+                0 if e.get("is_sp500") else 1,
+                e["symbol"],
+            ),
         )
 
         days_map: dict[str, list[dict[str, Any]]] = {}
         for ev in clean_events:
             days_map.setdefault(ev["date"], []).append(ev)
 
-        busiest_date = max(days_map.keys(), key=lambda d: len(days_map[d])) if days_map else None
+        in_month_events = [e for e in clean_events if start_iso <= e["date"] <= end_iso]
+        in_month_days = {d: evs for d, evs in days_map.items() if start_iso <= d <= end_iso}
+        busiest_date = max(in_month_days.keys(), key=lambda d: len(in_month_days[d])) if in_month_days else None
         sectors = sorted({ev["sector"] for ev in clean_events if ev.get("sector")})
+        source_used = " + ".join(sources_used) if sources_used else "NONE"
 
         return {
             "year": y,
@@ -537,13 +952,23 @@ class Sp500EarningsCalendarProvider:
             "month_label": datetime(y, m, 1).strftime("%B %Y").upper(),
             "start_date": start_iso,
             "end_date": end_iso,
+            "grid_start": grid_start_iso,
+            "grid_end": grid_end_iso,
             "source": source_used,
+            "sources_used": sources_used,
             "sp500_universe_size": len(sp500_map),
-            "total_events": len(clean_events),
-            "bmo_count": sum(1 for e in clean_events if e["time"] == "BMO"),
-            "amc_count": sum(1 for e in clean_events if e["time"] == "AMC"),
+            "total_events": len(in_month_events),
+            "grid_total_events": len(clean_events),
+            "bmo_count": sum(1 for e in in_month_events if e["time"] == "BMO"),
+            "amc_count": sum(1 for e in in_month_events if e["time"] == "AMC"),
+            "beat_count": sum(1 for e in in_month_events if e["outcome"] == "BEAT"),
+            "miss_count": sum(1 for e in in_month_events if e["outcome"] == "MISS"),
+            "met_count": sum(1 for e in in_month_events if e["outcome"] == "MET"),
+            "upcoming_count": sum(1 for e in in_month_events if e["outcome"] == "UPCOMING"),
+            "us_count": sum(1 for e in in_month_events if e["country"] == "US"),
+            "ca_count": sum(1 for e in in_month_events if e["country"] == "CA"),
             "busiest_date": busiest_date,
-            "busiest_count": len(days_map[busiest_date]) if busiest_date else 0,
+            "busiest_count": len(in_month_days[busiest_date]) if busiest_date else 0,
             "sectors": sectors,
             "days": days_map,
             "events": clean_events,

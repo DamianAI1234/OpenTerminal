@@ -140,7 +140,7 @@ def get_ctx() -> EngineContext:
     return ctx
 
 
-ENGINE_VERSION = "2.17.1"
+ENGINE_VERSION = "2.18.0"
 
 
 def _prewarm_core_workloads() -> None:
@@ -1255,15 +1255,15 @@ def get_sp500_earnings_calendar(
     month: int | None = Query(None),
     force: bool = Query(False),
 ) -> dict[str, Any]:
-    """Monthly S&P 500-only Earnings Calendar with company names, tickers, logos, BMO/AMC timing & EPS estimates."""
+    """Monthly Multi-Source Earnings Calendar (Nasdaq/Zacks + FMP + Alpha Vantage + Finnhub + TSX) with Beat/Miss/Met & timing."""
     c = get_ctx()
     today = datetime.now(timezone.utc).date()
     y = year or today.year
     m = month or today.month
-    ckey = f"earnings:sp500:{y:04d}-{m:02d}"
+    ckey = f"earnings:calendar:v2:{y:04d}-{m:02d}"
     return c.cache.get_or_compute(
         ckey,
-        ttl_sec=14400,
+        ttl_sec=1800,
         producer=lambda: c.earnings.get_monthly_sp500_calendar(year=y, month=m),
         force=force,
     )

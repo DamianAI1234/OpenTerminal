@@ -3,7 +3,7 @@
  * Shared across api.ts, preferences.ts, App.tsx, and NewsSystemDesk.tsx without circular imports.
  */
 
-export const CLIENT_APP_VERSION = '2.17.1'
+export const CLIENT_APP_VERSION = '2.18.0'
 export const LOCAL_ENGINE_URL = 'http://127.0.0.1:8765'
 
 const GATEWAY_CONN_STORAGE_KEY = 'ot_gateway_connection_v1'
