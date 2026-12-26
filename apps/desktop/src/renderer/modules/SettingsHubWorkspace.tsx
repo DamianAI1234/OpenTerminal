@@ -8,7 +8,6 @@ import {
   ExternalLink,
   KeyRound,
   Lock,
-  Monitor,
   RefreshCw,
   Rocket,
   Search,
@@ -35,7 +34,6 @@ import {
   resetToLocalEngine,
   setGatewayConnection
 } from '../lib/gatewayConfig'
-import { ColorLinkGroup } from '../lib/linkGroupBus'
 import {
   getCachedPreferences,
   getTickerTapePrefs,
@@ -55,13 +53,11 @@ import {
   subscribeCloudAccount
 } from '../lib/supabaseAccount'
 
-type SettingsSection = 'HUB' | 'API_KEYS' | 'WORKSPACE' | 'PROVIDERS' | 'DEV_MODE'
+type SettingsSection = 'HUB' | 'API_KEYS' | 'PROVIDERS' | 'DEV_MODE'
 type KeyCategoryTab = 'ALL' | 'REQUIRED' | 'DATA' | 'AI'
 
 interface SettingsHubWorkspaceProps {
   isActive?: boolean
-  linkGroup: ColorLinkGroup
-  onChangeLinkGroup: (next: ColorLinkGroup) => void
   onOpenProfile: () => void
 }
 
@@ -71,8 +67,6 @@ const DEFAULT_GITHUB_DMG_URL =
 
 export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
   isActive = true,
-  linkGroup,
-  onChangeLinkGroup,
   onOpenProfile
 }) => {
   const [section, setSection] = useState<SettingsSection>('HUB')
@@ -85,11 +79,8 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
   const [keyTab, setKeyTab] = useState<KeyCategoryTab>('ALL')
   const [savingKeys, setSavingKeys] = useState(false)
 
-  // Workspace Preferences & Multi-Monitor
+  // Workspace Preferences
   const [tapePrefs, setTapePrefs] = useState<TickerTapePrefs>(() => getTickerTapePrefs())
-  const [displays, setDisplays] = useState<
-    Array<{ index: number; label: string; width: number; height: number; isPrimary: boolean }>
-  >([])
 
   // Cloud Account & Owner Dev Publisher
   const [cloudProfile, setCloudProfile] = useState<CloudUserProfile | null>(() => getStoredProfileSummary())
@@ -197,10 +188,6 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
         }
       })
       .catch(() => {})
-
-    if (window.terminalBridge?.getDisplays) {
-      window.terminalBridge.getDisplays().then(setDisplays).catch(() => {})
-    }
   }
 
   useEffect(() => {
@@ -388,12 +375,6 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
       title: 'Account and security',
       subtitle: cloudProfile ? `${cloudProfile.email} · Touch ID & sync` : 'Sign in, Touch ID & profile',
       icon: <Lock size={20} strokeWidth={1.7} />
-    },
-    {
-      id: 'WORKSPACE',
-      title: 'Workspace & displays',
-      subtitle: `${displays.length || 1} display${(displays.length || 1) === 1 ? '' : 's'} · layouts & cache`,
-      icon: <Monitor size={20} strokeWidth={1.7} />
     },
     {
       id: 'PROVIDERS',
@@ -673,7 +654,6 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     padding: '15px 0',
-                    borderBottom: '1px solid #16161a',
                     cursor: 'pointer'
                   }}
                 >
@@ -699,43 +679,6 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                     <option value="SLOW">0.7x</option>
                     <option value="NORMAL">1.0x</option>
                     <option value="FAST">1.6x</option>
-                  </select>
-                </label>
-
-                {/* Color Link Group */}
-                <label
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '15px 0',
-                    cursor: 'pointer'
-                  }}
-                >
-                  <div>
-                    <div style={{ fontSize: 14, fontWeight: 500, color: '#f4f4f5' }}>Ticker link group</div>
-                    <div style={{ fontSize: 12.5, color: '#71717a', marginTop: 2 }}>
-                      Syncs active symbol across windows
-                    </div>
-                  </div>
-                  <select
-                    value={linkGroup}
-                    onChange={(e) => onChangeLinkGroup(e.target.value as ColorLinkGroup)}
-                    style={{
-                      background: '#141417',
-                      color: '#e4e4e7',
-                      border: '1px solid #27272c',
-                      borderRadius: 8,
-                      padding: '5px 10px',
-                      fontSize: 12,
-                      cursor: 'pointer'
-                    }}
-                  >
-                    <option value="AMBER">Amber</option>
-                    <option value="BLUE">Blue</option>
-                    <option value="GREEN">Green</option>
-                    <option value="PURPLE">Purple</option>
-                    <option value="NONE">Off</option>
                   </select>
                 </label>
               </div>
@@ -1309,105 +1252,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
           </form>
         )}
 
-        {/* ==================== SUB-PAGE 3: WORKSPACE & DISPLAYS ==================== */}
-        {section === 'WORKSPACE' && (
-          <div style={{ maxWidth: 760, display: 'flex', flexDirection: 'column', gap: 18 }}>
-            <div>
-              <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: '#fafafa' }}>Workspace &amp; displays</h2>
-              <p style={{ margin: '4px 0 0', fontSize: 13, color: '#71717a' }}>
-                Save multi-monitor pop-out layouts and manage local caches.
-              </p>
-            </div>
-
-            <div
-              style={{
-                padding: 20,
-                borderRadius: 14,
-                background: '#141417',
-                border: '1px solid #242429',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 14
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: 14, fontWeight: 600, color: '#fafafa' }}>Connected monitors</span>
-                <span style={{ fontSize: 12, color: '#71717a' }}>
-                  {displays.length || 1} display{(displays.length || 1) === 1 ? '' : 's'}
-                </span>
-              </div>
-
-              {displays.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {displays.map((d) => (
-                    <div
-                      key={d.index}
-                      style={{
-                        padding: '10px 12px',
-                        borderRadius: 9,
-                        background: '#0a0a0c',
-                        border: '1px solid #1f1f24',
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: 12.5
-                      }}
-                    >
-                      <span style={{ color: '#e4e4e7', fontWeight: 500 }}>
-                        {d.label || `Display ${d.index + 1}`} {d.isPrimary ? '(Primary)' : ''}
-                      </span>
-                      <span className="mono" style={{ color: '#71717a' }}>
-                        {d.width} × {d.height}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', paddingTop: 4 }}>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const res = await window.terminalBridge?.saveMonitorLayout()
-                    showToast(`Saved ${res?.savedPopouts ?? 0} detached window(s).`)
-                  }}
-                  style={{
-                    padding: '8px 16px',
-                    borderRadius: 999,
-                    background: '#fafafa',
-                    border: 'none',
-                    color: '#09090b',
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    cursor: 'pointer'
-                  }}
-                >
-                  Save monitor layout
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const res = await window.terminalBridge?.restoreMonitorLayout()
-                    showToast(`Restored ${res?.restoredPopouts ?? 0} detached window(s).`)
-                  }}
-                  style={{
-                    padding: '8px 16px',
-                    borderRadius: 999,
-                    background: '#1c1c21',
-                    border: '1px solid #2b2b32',
-                    color: '#e4e4e7',
-                    fontSize: 12.5,
-                    fontWeight: 500,
-                    cursor: 'pointer'
-                  }}
-                >
-                  Restore monitor layout
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* ==================== SUB-PAGE 4: DATA PROVIDERS + OPTIONAL GATEWAY ==================== */}
+        {/* ==================== SUB-PAGE 3: DATA PROVIDERS + OPTIONAL GATEWAY ==================== */}
         {section === 'PROVIDERS' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div>

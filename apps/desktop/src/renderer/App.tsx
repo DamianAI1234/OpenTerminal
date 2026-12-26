@@ -36,7 +36,7 @@ import {
   normalizeTickerInput,
   parseBloombergCommand
 } from './lib/commandParser'
-import { ColorLinkGroup, LINK_GROUP_COLORS, linkGroupBus } from './lib/linkGroupBus'
+import { ColorLinkGroup, linkGroupBus } from './lib/linkGroupBus'
 import {
   getCachedPreferences,
   getRecentSearches,
@@ -879,12 +879,6 @@ export const App: React.FC = () => {
         return (
           <SettingsHubWorkspace
             isActive={isVisible}
-            linkGroup={linkGroup}
-            onChangeLinkGroup={(next) => {
-              userInteractedRef.current = true
-              setLinkGroup(next)
-              if (!isPopout) updatePreferences({ linkGroup: next })
-            }}
             onOpenProfile={() => setProfileScreenOpen(true)}
           />
         )
@@ -1144,20 +1138,9 @@ export const App: React.FC = () => {
         }}
       />
 
-      {/* Row 3: Active Ticker Pill + Color Link Group + Last 5 Recent Searches Strip */}
+      {/* Row 3: Active Ticker Pill + Last 5 Recent Searches Strip */}
       <div className="context-sub-bar">
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-          <button
-            className="link-dot-btn"
-            style={{ background: LINK_GROUP_COLORS[linkGroup] }}
-            title={`Multi-Monitor Color Link Group: ${linkGroup} (Click to cycle)`}
-            onClick={() => {
-              userInteractedRef.current = true
-              const next = LINK_CYCLE[(LINK_CYCLE.indexOf(linkGroup) + 1) % LINK_CYCLE.length]
-              setLinkGroup(next)
-              if (!isPopout) updatePreferences({ linkGroup: next })
-            }}
-          />
           <button
             type="button"
             className="active-sym-pill"
@@ -1199,10 +1182,7 @@ export const App: React.FC = () => {
               ▶ SHOW LIVE TAPE
             </button>
           )}
-          <span>
-            LINK: <strong style={{ color: LINK_GROUP_COLORS[linkGroup] }}>{linkGroup}</strong> · TRADINGVIEW + CBOE +
-            FRED + SEC EDGAR
-          </span>
+          <span>TRADINGVIEW + CBOE + FRED + SEC EDGAR</span>
         </div>
       </div>
 
