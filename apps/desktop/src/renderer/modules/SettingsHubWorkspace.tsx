@@ -63,6 +63,30 @@ import {
   updateUserAvatar,
   updateUserProfileName
 } from '../lib/supabaseAccount'
+import { isVersionOlderThan } from '../lib/updateManifest'
+
+interface GitHubReleaseOption {
+  version: string
+  tag: string
+  publishedAt: string
+  notes: string
+  dmgUrl: string
+  onGitHub: boolean
+}
+
+const GITHUB_RELEASES_API = 'https://api.github.com/repos/DamianAI1234/OpenTerminal/releases?per_page=15'
+
+function compareSemverDesc(a: string, b: string): number {
+  if (a === b) return 0
+  return isVersionOlderThan(a, b) ? 1 : -1
+}
+
+function fmtShortDate(iso: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+}
 
 type SettingsSection = 'HUB' | 'PROFILE' | 'API_KEYS' | 'PROVIDERS' | 'DEV_MODE'
 type KeyCategoryTab = 'ALL' | 'REQUIRED' | 'DATA' | 'AI'
@@ -163,12 +187,15 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
   // Workspace Preferences
   const [tapePrefs, setTapePrefs] = useState<TickerTapePrefs>(() => getTickerTapePrefs())
 
-  // Owner Dev Publisher (simplified single-version push + collapsible Advanced)
+  // Owner Dev Publisher (auto-selects currently running latest version + GitHub release dropdown)
   const [cloudPolicy, setCloudPolicy] = useState<CloudReleasePolicy | null>(null)
+  const [ghReleases, setGhReleases] = useState<GitHubReleaseOption[]>([])
   const [devVersion, setDevVersion] = useState(CLIENT_APP_VERSION)
+  const [customVersionMode, setCustomVersionMode] = useState(false)
   const [devMinOverride, setDevMinOverride] = useState('')
   const [devDownloadUrl, setDevDownloadUrl] = useState(DEFAULT_GITHUB_DMG_URL)
   const [devNotes, setDevNotes] = useState('')
+  const [notesTouched, setNotesTouched] = useState(false)
   const [devReqKeys, setDevReqKeys] = useState<string[]>([
     'FRED_API_KEY',
     'FINNHUB_API_KEY',
@@ -276,13 +303,54 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
       .then((pol) => {
         if (!pol) return
         setCloudPolicy(pol)
-        const ver = pol.latest_version || pol.min_required_version || CLIENT_APP_VERSION
-        setDevVersion(ver)
-        setDevMinOverride(pol.min_required_version && pol.min_required_version !== ver ? pol.min_required_version : '')
-        setDevDownloadUrl(pol.download_url || DEFAULT_GITHUB_DMG_URL)
-        setDevNotes(pol.release_notes || '')
         if (Array.isArray(pol.required_keys) && pol.required_keys.length > 0) {
           setDevReqKeys(pol.required_keys)
+        }
+        // Keep currently running version auto-selected (never revert to an older pushed version!)
+        setDevNotes((prev) => prev || pol.release_notes || '')
+      })
+      .catch(() => {})
+
+    // Fetch published GitHub Releases so the Owner can pick any release from a dropdown (auto-defaults to latest)
+    fetch(GITHUB_RELEASES_API, { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : []))
+      .then((rows: unknown) => {
+        if (!Array.isArray(rows)) return
+        const parsed: GitHubReleaseOption[] = []
+        for (const item of rows) {
+          if (!item || typeof item !== 'object') continue
+          const r = item as {
+            tag_name?: string
+            published_at?: string
+            body?: string
+            draft?: boolean
+            assets?: Array<{ name?: string; browser_download_url?: string }>
+          }
+          if (r.draft || !r.tag_name) continue
+          const ver = String(r.tag_name).trim().replace(/^[vV]/, '')
+          if (!ver) continue
+          const dmgAsset = (r.assets || []).find((a) => String(a.name || '').toLowerCase().endsWith('.dmg'))
+          parsed.push({
+            version: ver,
+            tag: r.tag_name,
+            publishedAt: r.published_at || '',
+            notes: (r.body || '').trim(),
+            dmgUrl: dmgAsset?.browser_download_url || DEFAULT_GITHUB_DMG_URL,
+            onGitHub: true
+          })
+        }
+        setGhReleases(parsed)
+        // Auto-select latest release notes for the currently running version if user hasn't typed custom notes
+        const matchingCurrent = parsed.find((x) => x.version === CLIENT_APP_VERSION) || parsed[0]
+        if (matchingCurrent) {
+          const newest = isVersionOlderThan(CLIENT_APP_VERSION, matchingCurrent.version)
+            ? matchingCurrent.version
+            : CLIENT_APP_VERSION
+          setDevVersion(newest)
+          setDevDownloadUrl(DEFAULT_GITHUB_DMG_URL)
+          if (!notesTouched && matchingCurrent.notes) {
+            setDevNotes(matchingCurrent.notes)
+          }
         }
       })
       .catch(() => {})
@@ -601,6 +669,61 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
     })
   }, [registry, keyTab, keySearch, requiredKeySet])
 
+  const lastPushedVersion = cloudPolicy?.min_required_version || cloudPolicy?.latest_version || ''
+  const hasNewerLocalBuild = Boolean(lastPushedVersion && isVersionOlderThan(lastPushedVersion, CLIENT_APP_VERSION))
+
+  const versionDropdownOptions = useMemo<GitHubReleaseOption[]>(() => {
+    const byVer = new Map<string, GitHubReleaseOption>()
+    for (const rel of ghReleases) {
+      byVer.set(rel.version, rel)
+    }
+    if (!byVer.has(CLIENT_APP_VERSION)) {
+      byVer.set(CLIENT_APP_VERSION, {
+        version: CLIENT_APP_VERSION,
+        tag: `v${CLIENT_APP_VERSION}`,
+        publishedAt: '',
+        notes: '',
+        dmgUrl: DEFAULT_GITHUB_DMG_URL,
+        onGitHub: false
+      })
+    }
+    if (lastPushedVersion && !byVer.has(lastPushedVersion)) {
+      byVer.set(lastPushedVersion, {
+        version: lastPushedVersion,
+        tag: `v${lastPushedVersion}`,
+        publishedAt: cloudPolicy?.updated_at || '',
+        notes: cloudPolicy?.release_notes || '',
+        dmgUrl: cloudPolicy?.download_url || DEFAULT_GITHUB_DMG_URL,
+        onGitHub: false
+      })
+    }
+    return Array.from(byVer.values()).sort((a, b) => compareSemverDesc(a.version, b.version))
+  }, [ghReleases, lastPushedVersion, cloudPolicy])
+
+  const selectedReleaseMeta = useMemo(
+    () => versionDropdownOptions.find((o) => o.version === devVersion) || null,
+    [versionDropdownOptions, devVersion]
+  )
+
+  const handleSelectPushVersion = (val: string): void => {
+    if (val === '__CUSTOM__') {
+      setCustomVersionMode(true)
+      return
+    }
+    setCustomVersionMode(false)
+    setDevVersion(val)
+    setDevMinOverride('')
+    const opt = versionDropdownOptions.find((o) => o.version === val)
+    const latestVer = versionDropdownOptions[0]?.version || CLIENT_APP_VERSION
+    if (opt) {
+      setDevDownloadUrl(opt.version === latestVer ? DEFAULT_GITHUB_DMG_URL : opt.dmgUrl || DEFAULT_GITHUB_DMG_URL)
+      if (opt.notes) {
+        setDevNotes(opt.notes)
+        setNotesTouched(false)
+      }
+    }
+  }
+
   const hubCards: Array<{
     id: SettingsSection
     title: string
@@ -657,9 +780,11 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
     {
       id: 'DEV_MODE',
       title: 'Push update',
-      subtitle: cloudPolicy?.min_required_version
-        ? `Live gate v${cloudPolicy.min_required_version} · Owner Dev Mode`
-        : 'Push mandatory updates to users',
+      subtitle: hasNewerLocalBuild
+        ? `v${CLIENT_APP_VERSION} ready · last pushed v${lastPushedVersion}`
+        : lastPushedVersion
+          ? `Live on v${lastPushedVersion} · up to date`
+          : `Running v${CLIENT_APP_VERSION}`,
       icon: <Rocket size={20} strokeWidth={1.7} style={{ color: '#fbbf24' }} />,
       accent: 'rgba(251, 191, 36, 0.28)',
       hidden: !cloudProfile?.is_admin
@@ -1704,7 +1829,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
         {section === 'DEV_MODE' && cloudProfile?.is_admin && (
           <form
             onSubmit={handleDevPublishRelease}
-            style={{ maxWidth: 680, display: 'flex', flexDirection: 'column', gap: 20 }}
+            style={{ maxWidth: 680, display: 'flex', flexDirection: 'column', gap: 18 }}
           >
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1722,9 +1847,88 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                   Owner only
                 </span>
               </div>
-              <p style={{ margin: '5px 0 0', fontSize: 13, color: '#71717a' }}>
-                Require all users to update to the latest GitHub release in one click.
+              <p style={{ margin: '5px 0 0', fontSize: 13.5, color: '#a1a1aa', lineHeight: 1.5 }}>
+                {hasNewerLocalBuild ? (
+                  <>
+                    You&apos;re running <strong style={{ color: '#fafafa' }}>v{CLIENT_APP_VERSION}</strong> (last pushed:{' '}
+                    <strong style={{ color: '#d4d4d8' }}>v{lastPushedVersion}</strong>). Push{' '}
+                    <strong style={{ color: '#4ade80' }}>v{devVersion}</strong> to all users?
+                  </>
+                ) : lastPushedVersion ? (
+                  <>
+                    Users are currently on <strong style={{ color: '#4ade80' }}>v{lastPushedVersion}</strong> (matches this Mac).
+                    Select any release below if you want to republish or switch versions.
+                  </>
+                ) : (
+                  <>Push <strong style={{ color: '#fafafa' }}>v{devVersion}</strong> so every user gets the 1-click update prompt.</>
+                )}
               </p>
+            </div>
+
+            {/* Clean 2-Stat Version Summary Strip: Running on Mac vs Last Pushed Live */}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+              <div
+                style={{
+                  padding: '14px 16px',
+                  borderRadius: 12,
+                  background: '#141417',
+                  border: '1px solid #242429'
+                }}
+              >
+                <div style={{ fontSize: 11.5, color: '#71717a' }}>Running on this Mac</div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 }}>
+                  <span className="mono" style={{ fontSize: 18, fontWeight: 700, color: '#fafafa' }}>
+                    v{CLIENT_APP_VERSION}
+                  </span>
+                  {hasNewerLocalBuild && (
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        padding: '2px 8px',
+                        borderRadius: 999,
+                        background: 'rgba(74, 222, 128, 0.14)',
+                        color: '#4ade80'
+                      }}
+                    >
+                      Ready to push
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  padding: '14px 16px',
+                  borderRadius: 12,
+                  background: '#141417',
+                  border: '1px solid #242429'
+                }}
+              >
+                <div style={{ fontSize: 11.5, color: '#71717a' }}>Last pushed live</div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 }}>
+                  <span className="mono" style={{ fontSize: 18, fontWeight: 700, color: lastPushedVersion ? '#e4e4e7' : '#71717a' }}>
+                    {lastPushedVersion ? `v${lastPushedVersion}` : 'None yet'}
+                  </span>
+                  {lastPushedVersion && !hasNewerLocalBuild && (
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        padding: '2px 8px',
+                        borderRadius: 999,
+                        background: 'rgba(74, 222, 128, 0.14)',
+                        color: '#4ade80'
+                      }}
+                    >
+                      Up to date
+                    </span>
+                  )}
+                  {cloudPolicy?.updated_at && hasNewerLocalBuild && (
+                    <span style={{ fontSize: 11, color: '#71717a' }}>{fmtShortDate(cloudPolicy.updated_at)}</span>
+                  )}
+                </div>
+              </div>
             </div>
 
             <div
@@ -1738,44 +1942,70 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                 gap: 16
               }}
             >
-              {/* Single Clean Version Input + 1-Click Current Version Fill */}
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {/* Selectable Version Dropdown (Auto-defaults to latest / currently running version) */}
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span style={{ fontSize: 12.5, fontWeight: 500, color: '#a1a1aa' }}>Version to push</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDevVersion(CLIENT_APP_VERSION)
-                      setDevMinOverride('')
-                    }}
-                    style={{
-                      background: 'none',
-                      border: 'none',
-                      color: '#4ade80',
-                      fontSize: 12,
-                      fontWeight: 500,
-                      cursor: 'pointer',
-                      padding: 0
-                    }}
-                  >
-                    Use current (v{CLIENT_APP_VERSION})
-                  </button>
+                  {selectedReleaseMeta?.onGitHub ? (
+                    <span style={{ fontSize: 11.5, color: '#4ade80', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <Check size={12} /> Verified on GitHub Releases
+                    </span>
+                  ) : !customVersionMode ? (
+                    <span style={{ fontSize: 11.5, color: '#fbbf24' }}>Not yet uploaded to GitHub Releases</span>
+                  ) : null}
                 </div>
-                <input
-                  value={devVersion}
-                  onChange={(e) => setDevVersion(e.target.value)}
-                  placeholder={CLIENT_APP_VERSION}
+
+                <select
+                  value={customVersionMode ? '__CUSTOM__' : devVersion}
+                  onChange={(e) => handleSelectPushVersion(e.target.value)}
                   style={{
+                    width: '100%',
                     padding: '10px 12px',
                     borderRadius: 10,
                     background: '#0a0a0c',
                     border: '1px solid #27272c',
                     color: '#fafafa',
-                    fontSize: 14,
-                    fontWeight: 600
+                    fontSize: 13.5,
+                    fontWeight: 600,
+                    cursor: 'pointer'
                   }}
-                />
-              </label>
+                >
+                  {versionDropdownOptions.map((opt, idx) => {
+                    const tags: string[] = []
+                    if (opt.version === CLIENT_APP_VERSION) tags.push('Running on this Mac')
+                    if (idx === 0) tags.push('Latest')
+                    if (opt.version === lastPushedVersion) tags.push('Last pushed')
+                    const datePart = opt.publishedAt ? ` · ${fmtShortDate(opt.publishedAt)}` : ''
+                    const suffix = tags.length > 0 ? ` (${tags.join(' · ')})` : datePart
+                    return (
+                      <option key={opt.version} value={opt.version}>
+                        v{opt.version}
+                        {suffix}
+                      </option>
+                    )
+                  })}
+                  <option value="__CUSTOM__">Custom version...</option>
+                </select>
+
+                {customVersionMode && (
+                  <input
+                    value={devVersion}
+                    onChange={(e) => setDevVersion(e.target.value)}
+                    placeholder={CLIENT_APP_VERSION}
+                    autoFocus
+                    style={{
+                      marginTop: 6,
+                      padding: '9px 12px',
+                      borderRadius: 10,
+                      background: '#0a0a0c',
+                      border: '1px solid #34343c',
+                      color: '#fafafa',
+                      fontSize: 13.5,
+                      fontWeight: 600
+                    }}
+                  />
+                )}
+              </div>
 
               {/* Clean Release Notes */}
               <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -1783,7 +2013,10 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                 <textarea
                   rows={3}
                   value={devNotes}
-                  onChange={(e) => setDevNotes(e.target.value)}
+                  onChange={(e) => {
+                    setNotesTouched(true)
+                    setDevNotes(e.target.value)
+                  }}
                   placeholder="Short summary shown to users on the update screen..."
                   style={{
                     padding: '10px 12px',
@@ -1956,7 +2189,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                   cursor: 'pointer'
                 }}
               >
-                {devBusy ? 'Publishing...' : 'Publish update live'}
+                {devBusy ? 'Publishing...' : `Push v${(devVersion || CLIENT_APP_VERSION).trim().replace(/^[vV]/, '')} to all users`}
               </button>
             </div>
           </form>

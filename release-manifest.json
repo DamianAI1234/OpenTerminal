@@ -1,8 +1,8 @@
 {
-  "min_required_version": "2.18.2",
-  "latest_version": "2.18.2",
+  "min_required_version": "2.18.3",
+  "latest_version": "2.18.3",
   "download_url": "https://github.com/DamianAI1234/OpenTerminal/releases/latest/download/OpenTerminal-arm64.dmg",
-  "release_notes": "OpenTerminal v2.18.2: Unified Profile & Matte OLED Settings Hub, Redesigned Push Update Screen & Preview, Clean Earnings Calendar (Nasdaq/Zacks + TSX), 185/185 Equities Heatmap & Auto-Prompt Touch ID.",
+  "release_notes": "OpenTerminal v2.18.3: Smart Auto-Selected Push Update (Running vs Last Pushed + GitHub Releases Dropdown), Command+Option+Left/Right Tab Cycling, Unified Profile & Settings Hub, Matte OLED Earnings Calendar & 185/185 Equities Heatmap.",
   "required_keys": [
     "FRED_API_KEY",
     "FINNHUB_API_KEY",

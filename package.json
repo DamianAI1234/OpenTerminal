@@ -1,6 +1,6 @@
 {
   "name": "open-terminal",
-  "version": "2.18.2",
+  "version": "2.18.3",
   "private": true,
   "description": "Bloomberg-style Multi-Monitor Desktop Financial Terminal & Causal Backtesting Workstation",
   "scripts": {
