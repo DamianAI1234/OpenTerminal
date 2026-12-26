@@ -1,0 +1,22 @@
+{
+  "min_required_version": "2.16.0",
+  "latest_version": "2.16.0",
+  "download_url": "https://github.com/YOUR_GITHUB_USERNAME/open-terminal/releases/latest",
+  "release_notes": "OpenTerminal v2.16.0: Mandatory Free Full Pack API onboarding with 1-click signup links, Business & Credit Cycles (CLI, CFNAI, GDPNow), Live SEC EDGAR Corporate Bonds & OLED Obsidian Redesign.",
+  "required_keys": [
+    "FRED_API_KEY",
+    "FINNHUB_API_KEY",
+    "FMP_API_KEY",
+    "ALPHA_VANTAGE_API_KEY",
+    "MASSIVE_API_KEY",
+    "NOAA_API_KEY",
+    "SEC_USER_AGENT"
+  ],
+  "required_ai_any_of": [
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OLLAMA_MODEL"
+  ]
+}

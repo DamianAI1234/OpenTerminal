@@ -1,0 +1,28 @@
+# Dependencies & Virtual Environments
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets & Local Private State (NEVER push to public GitHub!)
+.env
+.env.*
+*.env
+keys.env
+
+# Build Outputs & Local Caches
+dist/
+out/
+release/
+services/engine/build/
+services/engine/dist/
+apps/desktop/dist/
+apps/desktop/out/
+data/
+*.duckdb
+*.duckdb.wal
+.theme-backups/
+
+# OS Artifacts
+.DS_Store

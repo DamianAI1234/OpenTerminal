@@ -1,0 +1,22 @@
+services:
+  - type: web
+    name: open-terminal-gateway
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /health
+    disk:
+      name: openterminal-data
+      mountPath: /data
+      sizeGB: 5
+    envVars:
+      - key: OPEN_TERMINAL_GATEWAY_MODE
+        value: "true"
+      - key: OPEN_TERMINAL_ADMIN_TOKEN
+        generateValue: true
+      - key: OPEN_TERMINAL_MIN_VERSION
+        value: "2.16.0"
+      - key: OPEN_TERMINAL_LATEST_VERSION
+        value: "2.16.0"
+      - key: OPEN_TERMINAL_DOWNLOAD_URL
+        value: ""

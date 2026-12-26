@@ -1,0 +1,35 @@
+{
+  "name": "@open-terminal/desktop",
+  "version": "2.16.0",
+  "private": true,
+  "description": "OpenTerminal — Institutional Multi-Asset Financial Terminal & Causal Backtesting Workstation",
+  "author": "OpenTerminal",
+  "main": "./out/main/index.js",
+  "scripts": {
+    "predev": "node scripts/ensure-electron.cjs",
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "dist:mac": "electron-vite build && electron-builder --mac --config electron-builder.yml",
+    "preview": "electron-vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest"
+  },
+  "dependencies": {
+    "lightweight-charts": "4.2.3",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^33.2.1",
+    "electron-builder": "^26.18.0",
+    "electron-vite": "^2.3.0",
+    "typescript": "^5.7.2",
+    "vite": "^5.4.11",
+    "vitest": "^2.1.8"
+  }
+}
