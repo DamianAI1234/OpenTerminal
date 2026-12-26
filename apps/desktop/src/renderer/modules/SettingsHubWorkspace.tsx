@@ -1,20 +1,23 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowLeft,
+  Camera,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ExternalLink,
+  Fingerprint,
   KeyRound,
-  Lock,
+  LogOut,
   RefreshCw,
   Rocket,
   Search,
   Server,
-  Shield,
   Sparkles,
   Trash2,
+  User,
   X
 } from 'lucide-react'
 import { WorkspaceErrorBanner } from '../components/WorkspaceErrorBanner'
@@ -37,39 +40,117 @@ import {
 import {
   getCachedPreferences,
   getTickerTapePrefs,
+  replaceLocalPreferencesFromCloud,
   subscribePreferences,
   TickerTapePrefs,
   updatePreferences
 } from '../lib/preferences'
 import {
+  buildAutoSecUserAgent,
   CloudReleasePolicy,
   CloudUserProfile,
   fetchCloudReleasePolicy,
+  getLocalAvatarUrl,
   getStoredProfileSummary,
+  hasCachedVaultEncryptionKey,
   publishCloudReleasePolicy,
   pushKeysToSupabaseCloud,
   schedulePushPortfolioToCloud,
   schedulePushPreferencesToCloud,
-  subscribeCloudAccount
+  signOutSupabase,
+  subscribeCloudAccount,
+  unlockAndSyncVaultWithPassword,
+  updateUserAvatar,
+  updateUserProfileName
 } from '../lib/supabaseAccount'
 
-type SettingsSection = 'HUB' | 'API_KEYS' | 'PROVIDERS' | 'DEV_MODE'
+type SettingsSection = 'HUB' | 'PROFILE' | 'API_KEYS' | 'PROVIDERS' | 'DEV_MODE'
 type KeyCategoryTab = 'ALL' | 'REQUIRED' | 'DATA' | 'AI'
 
 interface SettingsHubWorkspaceProps {
   isActive?: boolean
-  onOpenProfile: () => void
+  profile: CloudUserProfile | null
+  signedIn: boolean
+  onBack: () => void
+  onRequestSignIn: () => void
+  onProfileChanged: (next: CloudUserProfile | null) => void
 }
 
 const NON_SECRET_FIELDS = new Set(['SEC_USER_AGENT', 'OLLAMA_BASE_URL', 'OLLAMA_MODEL'])
 const DEFAULT_GITHUB_DMG_URL =
   'https://github.com/DamianAI1234/OpenTerminal/releases/latest/download/OpenTerminal-arm64.dmg'
 
+async function resizeImageFileToAvatarDataUrl(file: File): Promise<string> {
+  const rawUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('Could not read image file'))
+    reader.readAsDataURL(file)
+  })
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image()
+    el.onload = () => resolve(el)
+    el.onerror = () => reject(new Error('Invalid image file'))
+    el.src = rawUrl
+  })
+
+  const size = 256
+  const canvas = document.createElement('canvas')
+  canvas.width = size
+  canvas.height = size
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return rawUrl
+
+  const minSide = Math.min(img.width, img.height)
+  const sx = (img.width - minSide) / 2
+  const sy = (img.height - minSide) / 2
+  ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size)
+
+  const webp = canvas.toDataURL('image/webp', 0.88)
+  return webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/jpeg', 0.88)
+}
+
+function getInitials(profile: CloudUserProfile | null): string {
+  if (!profile) return 'OT'
+  const f = (profile.first_name || '').trim()
+  const l = (profile.last_name || '').trim()
+  if (f && l) return `${f[0]}${l[0]}`.toUpperCase()
+  if (f) return f.slice(0, 2).toUpperCase()
+  const em = (profile.email || '').trim()
+  return em ? em.slice(0, 2).toUpperCase() : 'OT'
+}
+
 export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
   isActive = true,
-  onOpenProfile
+  profile: externalProfile,
+  signedIn,
+  onBack,
+  onRequestSignIn,
+  onProfileChanged
 }) => {
   const [section, setSection] = useState<SettingsSection>('HUB')
+
+  // Profile, Avatar & Touch ID state
+  const [cloudProfile, setCloudProfile] = useState<CloudUserProfile | null>(
+    () => externalProfile || getStoredProfileSummary()
+  )
+  const [localAvatar, setLocalAvatar] = useState<string | null>(
+    () => externalProfile?.avatar_url || getLocalAvatarUrl()
+  )
+  const [firstName, setFirstName] = useState(externalProfile?.first_name || '')
+  const [lastName, setLastName] = useState(externalProfile?.last_name || '')
+  const [vaultPwd, setVaultPwd] = useState('')
+  const [touchIdPwd, setTouchIdPwd] = useState('')
+  const [bioStatus, setBioStatus] = useState<{
+    supported: boolean
+    touchIdAvailable: boolean
+    encryptionAvailable: boolean
+    hasSavedCredentials: boolean
+    savedEmail: string | null
+  } | null>(null)
+  const [profileBusy, setProfileBusy] = useState(false)
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   // Vault & Provider Health
   const [vault, setVault] = useState<KeysVaultResponse | null>(null)
@@ -82,11 +163,10 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
   // Workspace Preferences
   const [tapePrefs, setTapePrefs] = useState<TickerTapePrefs>(() => getTickerTapePrefs())
 
-  // Cloud Account & Owner Dev Publisher
-  const [cloudProfile, setCloudProfile] = useState<CloudUserProfile | null>(() => getStoredProfileSummary())
+  // Owner Dev Publisher (simplified single-version push + collapsible Advanced)
   const [cloudPolicy, setCloudPolicy] = useState<CloudReleasePolicy | null>(null)
-  const [devMinVer, setDevMinVer] = useState(CLIENT_APP_VERSION)
-  const [devLatestVer, setDevLatestVer] = useState(CLIENT_APP_VERSION)
+  const [devVersion, setDevVersion] = useState(CLIENT_APP_VERSION)
+  const [devMinOverride, setDevMinOverride] = useState('')
   const [devDownloadUrl, setDevDownloadUrl] = useState(DEFAULT_GITHUB_DMG_URL)
   const [devNotes, setDevNotes] = useState('')
   const [devReqKeys, setDevReqKeys] = useState<string[]>([
@@ -98,11 +178,11 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
     'NOAA_API_KEY',
     'SEC_USER_AGENT'
   ])
-  const [showReqKeysEditor, setShowReqKeysEditor] = useState(false)
+  const [showDevAdvanced, setShowDevAdvanced] = useState(false)
   const [devBusy, setDevBusy] = useState(false)
   const [syncBusy, setSyncBusy] = useState(false)
 
-  // Optional Advanced Self-Hosted Gateway (collapsed neatly inside Data Providers)
+  // Optional Advanced Self-Hosted Gateway (collapsed inside Data Providers)
   const initialConn = getGatewayConnection()
   const [connUrl, setConnUrl] = useState(initialConn.serverUrl)
   const [connToken, setConnToken] = useState(initialConn.inviteToken)
@@ -127,7 +207,23 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
   }, [toast])
 
   useEffect(() => {
-    const unsubAcct = subscribeCloudAccount((prof) => setCloudProfile(prof))
+    setCloudProfile(externalProfile)
+    if (externalProfile) {
+      setFirstName(externalProfile.first_name || '')
+      setLastName(externalProfile.last_name || '')
+      if (externalProfile.avatar_url !== undefined) setLocalAvatar(externalProfile.avatar_url || null)
+    }
+  }, [externalProfile])
+
+  useEffect(() => {
+    const unsubAcct = subscribeCloudAccount((prof) => {
+      setCloudProfile(prof)
+      if (prof) {
+        setFirstName(prof.first_name || '')
+        setLastName(prof.last_name || '')
+        if (prof.avatar_url !== undefined) setLocalAvatar(prof.avatar_url || null)
+      }
+    })
     const unsubPrefs = subscribePreferences((prefs) => setTapePrefs(getTickerTapePrefs(prefs)))
     return () => {
       unsubAcct()
@@ -135,11 +231,12 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
     }
   }, [])
 
-  // Esc goes back from any Settings sub-page to the main Settings Hub
+  // Esc navigates back: Sub-page -> Settings Hub -> Dashboard
   useEffect(() => {
-    if (!isActive || section === 'HUB') return
+    if (!isActive) return
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
+      if (e.key !== 'Escape') return
+      if (section !== 'HUB') {
         e.stopPropagation()
         setSection('HUB')
       }
@@ -179,8 +276,9 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
       .then((pol) => {
         if (!pol) return
         setCloudPolicy(pol)
-        setDevMinVer(pol.min_required_version || CLIENT_APP_VERSION)
-        setDevLatestVer(pol.latest_version || CLIENT_APP_VERSION)
+        const ver = pol.latest_version || pol.min_required_version || CLIENT_APP_VERSION
+        setDevVersion(ver)
+        setDevMinOverride(pol.min_required_version && pol.min_required_version !== ver ? pol.min_required_version : '')
         setDevDownloadUrl(pol.download_url || DEFAULT_GITHUB_DMG_URL)
         setDevNotes(pol.release_notes || '')
         if (Array.isArray(pol.required_keys) && pol.required_keys.length > 0) {
@@ -188,6 +286,8 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
         }
       })
       .catch(() => {})
+
+    window.terminalBridge?.biometric?.getStatus().then(setBioStatus).catch(() => {})
   }
 
   useEffect(() => {
@@ -212,16 +312,144 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
   const handleSyncAccount = async (): Promise<void> => {
     setSyncBusy(true)
     try {
-      await pushKeysToSupabaseCloud(async () => (await terminalApi.exportKeysForSync()).keys)
+      const keysOk = await pushKeysToSupabaseCloud(async () => (await terminalApi.exportKeysForSync()).keys)
       schedulePushPreferencesToCloud(getCachedPreferences() as Record<string, unknown>)
       schedulePushPortfolioToCloud(() => terminalApi.exportPortfolioState())
-      showToast('Account synced — API keys, layouts, watchlist & portfolio backed up.')
+      showToast(
+        keysOk
+          ? 'Account synced — API keys, layouts, watchlist & portfolio backed up.'
+          : 'Synced layouts & portfolio. Unlock your vault once in Profile to sync encrypted API keys.'
+      )
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Sync failed', true)
     } finally {
       setSyncBusy(false)
     }
   }
+
+  // --- Profile Handlers ---
+
+  const handleFileChange = async (ev: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
+    const file = ev.target.files?.[0]
+    ev.target.value = ''
+    if (!file) return
+    setProfileBusy(true)
+    try {
+      const dataUrl = await resizeImageFileToAvatarDataUrl(file)
+      setLocalAvatar(dataUrl)
+      const updated = await updateUserAvatar(dataUrl)
+      if (updated) onProfileChanged(updated)
+      showToast('Profile picture updated and synced to your account.')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update photo', true)
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+
+  const handleRemoveAvatar = async (): Promise<void> => {
+    setProfileBusy(true)
+    try {
+      setLocalAvatar(null)
+      const updated = await updateUserAvatar(null)
+      if (updated) onProfileChanged(updated)
+      showToast('Profile picture reset to initials.')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to remove photo', true)
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+
+  const handleSaveName = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!firstName.trim() || !lastName.trim()) {
+      showToast('Enter both your first name and last name.', true)
+      return
+    }
+    setProfileBusy(true)
+    try {
+      const updated = await updateUserProfileName(firstName, lastName)
+      if (updated) onProfileChanged(updated)
+      if (cloudProfile?.email) {
+        const secHdr = buildAutoSecUserAgent(firstName, lastName, cloudProfile.email)
+        await terminalApi.updateKeys({ SEC_USER_AGENT: secHdr }).catch(() => {})
+      }
+      showToast('Profile saved & SEC EDGAR identity updated.')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save profile', true)
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+
+  const handleUnlockAndBackup = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!vaultPwd.trim()) return
+    setProfileBusy(true)
+    try {
+      const res = await unlockAndSyncVaultWithPassword(vaultPwd, {
+        exportLocalKeys: async () => (await terminalApi.exportKeysForSync()).keys,
+        applyLocalKeys: async (keys) => terminalApi.updateKeys(keys),
+        getLocalPrefs: () => getCachedPreferences() as Record<string, unknown>,
+        applyLocalPrefs: (prefs) => replaceLocalPreferencesFromCloud(prefs),
+        exportLocalPortfolio: () => terminalApi.exportPortfolioState(),
+        restoreLocalPortfolio: (portfolio) => terminalApi.restorePortfolioState(portfolio)
+      })
+      const savedPwd = vaultPwd
+      setVaultPwd('')
+      if (res.profile) onProfileChanged(res.profile)
+      if (cloudProfile?.email && bioStatus?.supported && window.terminalBridge?.biometric) {
+        const nextBio = await window.terminalBridge.biometric.saveCredentials(cloudProfile.email, savedPwd).catch(() => null)
+        if (nextBio) setBioStatus(nextBio)
+      }
+      showToast(`Encrypted & backed up ${res.uploadedKeysCount} API keys to your account.`)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Invalid password or sync failed', true)
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+
+  const handleEnableTouchId = async (e: React.FormEvent): Promise<void> => {
+    e.preventDefault()
+    if (!cloudProfile?.email || !touchIdPwd.trim() || !window.terminalBridge?.biometric) return
+    setProfileBusy(true)
+    try {
+      await unlockAndSyncVaultWithPassword(touchIdPwd, {
+        exportLocalKeys: async () => (await terminalApi.exportKeysForSync()).keys,
+        applyLocalKeys: async (keys) => terminalApi.updateKeys(keys),
+        getLocalPrefs: () => getCachedPreferences() as Record<string, unknown>,
+        applyLocalPrefs: (prefs) => replaceLocalPreferencesFromCloud(prefs),
+        exportLocalPortfolio: () => terminalApi.exportPortfolioState(),
+        restoreLocalPortfolio: (portfolio) => terminalApi.restorePortfolioState(portfolio)
+      })
+      const nextBio = await window.terminalBridge.biometric.saveCredentials(cloudProfile.email, touchIdPwd)
+      setBioStatus(nextBio)
+      setTouchIdPwd('')
+      showToast(
+        nextBio.touchIdAvailable ? 'Touch ID Quick-Unlock enabled on this Mac.' : 'macOS Keychain Unlock enabled.'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not verify password for Touch ID', true)
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+
+  const handleDisableTouchId = async (): Promise<void> => {
+    if (!window.terminalBridge?.biometric) return
+    setProfileBusy(true)
+    try {
+      const nextBio = await window.terminalBridge.biometric.clear()
+      setBioStatus(nextBio)
+      showToast('Removed saved Touch ID credentials from this Mac.')
+    } finally {
+      setProfileBusy(false)
+    }
+  }
+
+  // --- API Keys & Dev Publisher Handlers ---
 
   const handleSaveKeys = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
@@ -258,12 +486,14 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
 
   const handleDevPublishRelease = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault()
+    const cleanVer = devVersion.trim().replace(/^[vV]/, '') || CLIENT_APP_VERSION
+    const cleanMin = devMinOverride.trim().replace(/^[vV]/, '') || cleanVer
     setDevBusy(true)
     try {
       const updated = await publishCloudReleasePolicy({
-        min_required_version: devMinVer,
-        latest_version: devLatestVer,
-        download_url: devDownloadUrl || DEFAULT_GITHUB_DMG_URL,
+        min_required_version: cleanMin,
+        latest_version: cleanVer,
+        download_url: devDownloadUrl.trim() || DEFAULT_GITHUB_DMG_URL,
         release_notes: devNotes,
         required_keys: devReqKeys,
         required_ai_any_of: cloudPolicy?.required_ai_any_of || [
@@ -275,7 +505,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
         ]
       })
       setCloudPolicy(updated)
-      showToast(`Live! Anyone below v${updated.min_required_version} now gets the 1-click update prompt.`)
+      showToast(`Published v${updated.latest_version} live! Anyone below v${updated.min_required_version} now gets the 1-click update prompt.`)
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Publish failed', true)
     } finally {
@@ -331,6 +561,23 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
     }
   }
 
+  const effectiveAvatar = cloudProfile?.avatar_url ?? localAvatar
+  const initials = getInitials(cloudProfile)
+  const displayName =
+    cloudProfile?.first_name || cloudProfile?.last_name
+      ? `${cloudProfile.first_name} ${cloudProfile.last_name}`.trim()
+      : cloudProfile?.email || 'Not signed in'
+
+  const hasVaultKey = hasCachedVaultEncryptionKey()
+  const hasEncryptedKeysCloud = Boolean(cloudProfile?.encrypted_keys_blob)
+  const needsVaultUnlock = signedIn && (!hasVaultKey || !hasEncryptedKeysCloud)
+  const hasPrefsCloud = Boolean(cloudProfile?.preferences && Object.keys(cloudProfile.preferences).length > 0)
+  const hasPortfolioCloud = Boolean(
+    cloudProfile?.portfolio &&
+      typeof cloudProfile.portfolio === 'object' &&
+      Boolean((cloudProfile.portfolio as { initialized?: boolean }).initialized)
+  )
+
   const providers = vault?.providers || {}
   const masks = vault?.key_masks || {}
   const registry = vault?.registry || []
@@ -355,13 +602,44 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
   }, [registry, keyTab, keySearch, requiredKeySet])
 
   const hubCards: Array<{
-    id: SettingsSection | 'PROFILE'
+    id: SettingsSection
     title: string
     subtitle: string
     icon: React.ReactNode
     accent?: string
     hidden?: boolean
   }> = [
+    {
+      id: 'PROFILE',
+      title: 'Profile & security',
+      subtitle: signedIn ? `${displayName} · Touch ID & sync` : 'Sign in, photo & Touch ID',
+      icon: (
+        <span
+          style={{
+            width: 28,
+            height: 28,
+            borderRadius: '50%',
+            overflow: 'hidden',
+            background: '#222228',
+            border: '1px solid #34343d',
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            fontSize: 10.5,
+            fontWeight: 700,
+            color: '#fafafa'
+          }}
+        >
+          {effectiveAvatar ? (
+            <img src={effectiveAvatar} alt="Profile" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+          ) : signedIn ? (
+            initials
+          ) : (
+            <User size={15} />
+          )}
+        </span>
+      )
+    },
     {
       id: 'API_KEYS',
       title: 'API keys & feeds',
@@ -371,12 +649,6 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
       icon: <KeyRound size={20} strokeWidth={1.7} />
     },
     {
-      id: 'PROFILE',
-      title: 'Account and security',
-      subtitle: cloudProfile ? `${cloudProfile.email} · Touch ID & sync` : 'Sign in, Touch ID & profile',
-      icon: <Lock size={20} strokeWidth={1.7} />
-    },
-    {
       id: 'PROVIDERS',
       title: 'Data providers',
       subtitle: totalProvidersCount > 0 ? `${activeProvidersCount} of ${totalProvidersCount} feeds online` : 'Live feed health',
@@ -384,9 +656,9 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
     },
     {
       id: 'DEV_MODE',
-      title: 'Owner Dev Mode',
+      title: 'Push update',
       subtitle: cloudPolicy?.min_required_version
-        ? `Live gate v${cloudPolicy.min_required_version} · push updates`
+        ? `Live gate v${cloudPolicy.min_required_version} · Owner Dev Mode`
         : 'Push mandatory updates to users',
       icon: <Rocket size={20} strokeWidth={1.7} style={{ color: '#fbbf24' }} />,
       accent: 'rgba(251, 191, 36, 0.28)',
@@ -404,38 +676,48 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
         padding: '24px 32px 48px'
       }}
     >
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        style={{ display: 'none' }}
+        onChange={handleFileChange}
+      />
+
       <div style={{ maxWidth: 1160, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 24 }}>
-        {/* TOP HEADER BAR (Matches uploaded clean Wealthsimple Settings header) */}
+        {/* TOP HEADER BAR */}
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
-          {section === 'HUB' ? (
-            <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: '#fafafa', letterSpacing: '-0.025em' }}>
-              Settings
-            </h1>
-          ) : (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
             <button
               type="button"
-              onClick={() => setSection('HUB')}
+              onClick={() => (section === 'HUB' ? onBack() : setSection('HUB'))}
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: 8,
-                padding: '6px 14px 6px 10px',
+                gap: 7,
+                padding: '6px 13px 6px 10px',
                 borderRadius: 999,
                 background: '#161619',
                 border: '1px solid #27272c',
                 color: '#f4f4f5',
-                fontSize: 13,
+                fontSize: 12.5,
                 fontWeight: 600,
                 cursor: 'pointer'
               }}
             >
-              <ArrowLeft size={15} />
-              Settings
+              <ArrowLeft size={14} />
+              {section === 'HUB' ? 'Dashboard' : 'Settings'}
               <span style={{ color: '#71717a', fontSize: 11, fontWeight: 500 }}>(Esc)</span>
             </button>
-          )}
 
-          {/* Top-right sleek rounded pills (matching Wealthsimple Pro / Move money / Add account) */}
+            {section === 'HUB' && (
+              <h1 style={{ margin: 0, fontSize: 22, fontWeight: 700, color: '#fafafa', letterSpacing: '-0.025em' }}>
+                Settings
+              </h1>
+            )}
+          </div>
+
+          {/* Right Rounded Pill Actions (Wealthsimple style) */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             {cloudProfile?.is_admin && (
               <button
@@ -445,7 +727,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 6,
-                  padding: '7px 16px',
+                  padding: '7px 15px',
                   borderRadius: 999,
                   background: section === 'DEV_MODE' ? 'rgba(251, 191, 36, 0.16)' : '#141417',
                   border: '1px solid rgba(251, 191, 36, 0.42)',
@@ -460,7 +742,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
               </button>
             )}
 
-            {cloudProfile && (
+            {signedIn && (
               <button
                 type="button"
                 disabled={syncBusy}
@@ -469,7 +751,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 6,
-                  padding: '7px 15px',
+                  padding: '7px 14px',
                   borderRadius: 999,
                   background: '#18181b',
                   border: '1px solid #27272c',
@@ -484,26 +766,49 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={onOpenProfile}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '7px 15px',
-                borderRadius: 999,
-                background: '#18181b',
-                border: '1px solid #27272c',
-                color: '#e4e4e7',
-                fontSize: 12.5,
-                fontWeight: 500,
-                cursor: 'pointer'
-              }}
-            >
-              <Shield size={13} style={{ color: '#4ade80' }} />
-              v{CLIENT_APP_VERSION}
-            </button>
+            {signedIn ? (
+              <button
+                type="button"
+                onClick={async () => {
+                  await signOutSupabase()
+                  onProfileChanged(null)
+                  onRequestSignIn()
+                }}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '7px 14px',
+                  borderRadius: 999,
+                  background: '#18181b',
+                  border: '1px solid #27272c',
+                  color: '#fca5a5',
+                  fontSize: 12.5,
+                  fontWeight: 500,
+                  cursor: 'pointer'
+                }}
+              >
+                <LogOut size={13} />
+                Sign out
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onRequestSignIn}
+                style={{
+                  padding: '7px 16px',
+                  borderRadius: 999,
+                  background: '#fafafa',
+                  border: 'none',
+                  color: '#09090b',
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                Sign in
+              </button>
+            )}
           </div>
         </div>
 
@@ -536,7 +841,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
 
         {vaultError && <WorkspaceErrorBanner title="Engine Connection" message={vaultError} onRetry={loadAll} />}
 
-        {/* ==================== MAIN SETTINGS HUB (Matches uploaded screenshot) ==================== */}
+        {/* ==================== MAIN SETTINGS HUB (Clean 2-Column Layout) ==================== */}
         {section === 'HUB' && (
           <div
             style={{
@@ -554,10 +859,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                   <button
                     key={card.id}
                     type="button"
-                    onClick={() => {
-                      if (card.id === 'PROFILE') onOpenProfile()
-                      else setSection(card.id)
-                    }}
+                    onClick={() => setSection(card.id)}
                     style={{
                       textAlign: 'left',
                       padding: '22px 24px',
@@ -571,7 +873,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                       flexDirection: 'column',
                       justifyContent: 'space-between',
                       gap: 14,
-                      transition: 'background 140ms ease, border-color 140ms ease, transform 140ms ease'
+                      transition: 'background 140ms ease, border-color 140ms ease'
                     }}
                     onMouseOver={(e) => {
                       e.currentTarget.style.background = '#1b1b20'
@@ -583,7 +885,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                     }}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', width: '100%' }}>
-                      <span style={{ color: '#e4e4e7', display: 'inline-flex' }}>{card.icon}</span>
+                      <span style={{ color: '#e4e4e7', display: 'inline-flex', alignItems: 'center' }}>{card.icon}</span>
                       <ChevronRight size={15} style={{ color: '#52525b' }} />
                     </div>
                     <div>
@@ -598,7 +900,6 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
 
             {/* RIGHT: Clean "General preferences" + "System & releases" Sidebar */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 28 }}>
-              {/* General preferences */}
               <div style={{ display: 'flex', flexDirection: 'column' }}>
                 <div
                   style={{
@@ -612,7 +913,6 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                   General preferences
                 </div>
 
-                {/* Live Ticker Tape */}
                 <label
                   style={{
                     display: 'flex',
@@ -647,7 +947,6 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                   </select>
                 </label>
 
-                {/* Tape Scroll Speed */}
                 <label
                   style={{
                     display: 'flex',
@@ -683,7 +982,6 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                 </label>
               </div>
 
-              {/* System & releases (Matches "How can we help?" sidebar section) */}
               <div style={{ display: 'flex', flexDirection: 'column' }}>
                 <div
                   style={{
@@ -764,7 +1062,398 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
           </div>
         )}
 
-        {/* ==================== SUB-PAGE 1: API KEYS & DATA FEEDS ==================== */}
+        {/* ==================== SUB-PAGE: PROFILE & SECURITY (Integrated into Settings) ==================== */}
+        {section === 'PROFILE' && (
+          <div style={{ maxWidth: 820, display: 'flex', flexDirection: 'column', gap: 18 }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: '#fafafa' }}>Profile &amp; security</h2>
+              <p style={{ margin: '4px 0 0', fontSize: 13, color: '#71717a' }}>
+                Manage your profile photo, name, macOS Touch ID unlock, and encrypted cross-device sync.
+              </p>
+            </div>
+
+            {/* Avatar + Name Card */}
+            <div
+              style={{
+                padding: 24,
+                borderRadius: 14,
+                background: '#141417',
+                border: '1px solid #242429',
+                display: 'grid',
+                gridTemplateColumns: '170px 1fr',
+                gap: 28,
+                alignItems: 'center'
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
+                <button
+                  type="button"
+                  disabled={profileBusy}
+                  onClick={() => fileInputRef.current?.click()}
+                  style={{
+                    position: 'relative',
+                    width: 96,
+                    height: 96,
+                    borderRadius: '50%',
+                    padding: 0,
+                    cursor: 'pointer',
+                    border: '2px solid #32323a',
+                    background: '#1d1d22',
+                    overflow: 'hidden',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    color: '#fafafa',
+                    fontSize: 28,
+                    fontWeight: 700
+                  }}
+                >
+                  {effectiveAvatar ? (
+                    <img
+                      src={effectiveAvatar}
+                      alt="Profile"
+                      style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }}
+                    />
+                  ) : signedIn ? (
+                    initials
+                  ) : (
+                    <User size={34} />
+                  )}
+                  <span
+                    style={{
+                      position: 'absolute',
+                      inset: 'auto 0 0 0',
+                      height: 26,
+                      background: 'rgba(9, 9, 11, 0.80)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 4,
+                      fontSize: 10.5,
+                      color: '#e4e4e7'
+                    }}
+                  >
+                    <Camera size={11} />
+                    Edit
+                  </span>
+                </button>
+
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    disabled={profileBusy}
+                    onClick={() => fileInputRef.current?.click()}
+                    style={{
+                      padding: '5px 12px',
+                      borderRadius: 999,
+                      background: '#222228',
+                      border: '1px solid #32323b',
+                      color: '#f4f4f5',
+                      fontSize: 11.5,
+                      fontWeight: 500,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    {effectiveAvatar ? 'Change' : 'Upload'}
+                  </button>
+                  {effectiveAvatar && (
+                    <button
+                      type="button"
+                      disabled={profileBusy}
+                      onClick={() => void handleRemoveAvatar()}
+                      style={{
+                        padding: '5px 10px',
+                        borderRadius: 999,
+                        background: 'transparent',
+                        border: '1px solid #2b2b32',
+                        color: '#fca5a5',
+                        fontSize: 11.5,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <form onSubmit={handleSaveName} style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                    <span style={{ fontSize: 12, color: '#a1a1aa' }}>First name</span>
+                    <input
+                      value={firstName}
+                      onChange={(e) => setFirstName(e.target.value)}
+                      placeholder="First name"
+                      style={{
+                        padding: '9px 11px',
+                        borderRadius: 9,
+                        background: '#0a0a0c',
+                        border: '1px solid #27272c',
+                        color: '#fafafa',
+                        fontSize: 13
+                      }}
+                    />
+                  </label>
+                  <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                    <span style={{ fontSize: 12, color: '#a1a1aa' }}>Last name</span>
+                    <input
+                      value={lastName}
+                      onChange={(e) => setLastName(e.target.value)}
+                      placeholder="Last name"
+                      style={{
+                        padding: '9px 11px',
+                        borderRadius: 9,
+                        background: '#0a0a0c',
+                        border: '1px solid #27272c',
+                        color: '#fafafa',
+                        fontSize: 13
+                      }}
+                    />
+                  </label>
+                </div>
+
+                <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  <span style={{ fontSize: 12, color: '#a1a1aa' }}>Email address (auto-configures SEC EDGAR)</span>
+                  <input
+                    value={cloudProfile?.email || ''}
+                    disabled
+                    style={{
+                      padding: '9px 11px',
+                      borderRadius: 9,
+                      background: '#0a0a0c',
+                      border: '1px solid #1f1f24',
+                      color: '#71717a',
+                      fontSize: 13
+                    }}
+                  />
+                </label>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="submit"
+                    disabled={profileBusy || !signedIn}
+                    style={{
+                      padding: '8px 18px',
+                      borderRadius: 999,
+                      background: '#fafafa',
+                      border: 'none',
+                      color: '#09090b',
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    {profileBusy ? 'Saving...' : 'Save profile'}
+                  </button>
+                </div>
+              </form>
+            </div>
+
+            {/* Initial Encrypted Vault Unlock (only shown if pending) */}
+            {needsVaultUnlock && (
+              <form
+                onSubmit={handleUnlockAndBackup}
+                style={{
+                  padding: 20,
+                  borderRadius: 14,
+                  background: '#141417',
+                  border: '1px solid rgba(251, 191, 36, 0.35)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10
+                }}
+              >
+                <div style={{ fontSize: 14, fontWeight: 600, color: '#fde68a' }}>Finish encrypted cloud backup</div>
+                <div style={{ fontSize: 12.5, color: '#a1a1aa', lineHeight: 1.5 }}>
+                  Enter your account password once to encrypt and back up all local API keys to your account.
+                </div>
+                <div style={{ display: 'flex', gap: 8, maxWidth: 440 }}>
+                  <input
+                    type="password"
+                    placeholder="Account password"
+                    value={vaultPwd}
+                    onChange={(e) => setVaultPwd(e.target.value)}
+                    style={{
+                      flex: 1,
+                      padding: '9px 11px',
+                      borderRadius: 9,
+                      background: '#0a0a0c',
+                      border: '1px solid #27272c',
+                      color: '#fafafa',
+                      fontSize: 13
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    disabled={profileBusy}
+                    style={{
+                      padding: '9px 16px',
+                      borderRadius: 999,
+                      background: '#fafafa',
+                      border: 'none',
+                      color: '#09090b',
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    Encrypt &amp; sync
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Touch ID & macOS Keychain Card */}
+            {bioStatus?.supported && signedIn && (
+              <div
+                style={{
+                  padding: 20,
+                  borderRadius: 14,
+                  background: '#141417',
+                  border: '1px solid #242429',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 12
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 14.5, fontWeight: 600, color: '#fafafa' }}>
+                    <Fingerprint size={17} style={{ color: '#4ade80' }} />
+                    Touch ID &amp; macOS Keychain
+                  </div>
+                  <span
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 600,
+                      color: bioStatus.hasSavedCredentials ? '#4ade80' : '#71717a'
+                    }}
+                  >
+                    {bioStatus.hasSavedCredentials ? 'Enabled' : 'Not enabled'}
+                  </span>
+                </div>
+
+                {bioStatus.hasSavedCredentials ? (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+                    <div style={{ fontSize: 12.5, color: '#8e8e93', lineHeight: 1.5 }}>
+                      Touch ID automatically prompts when signing in on this Mac.
+                    </div>
+                    <button
+                      type="button"
+                      disabled={profileBusy}
+                      onClick={() => void handleDisableTouchId()}
+                      style={{
+                        padding: '7px 14px',
+                        borderRadius: 999,
+                        background: 'transparent',
+                        border: '1px solid #2c2c34',
+                        color: '#fca5a5',
+                        fontSize: 12,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Disable on this Mac
+                    </button>
+                  </div>
+                ) : (
+                  <form onSubmit={handleEnableTouchId} style={{ display: 'flex', gap: 8, maxWidth: 440 }}>
+                    <input
+                      type="password"
+                      placeholder="Verify account password to enable..."
+                      value={touchIdPwd}
+                      onChange={(e) => setTouchIdPwd(e.target.value)}
+                      style={{
+                        flex: 1,
+                        padding: '9px 11px',
+                        borderRadius: 9,
+                        background: '#0a0a0c',
+                        border: '1px solid #27272c',
+                        color: '#fafafa',
+                        fontSize: 13
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      disabled={profileBusy}
+                      style={{
+                        padding: '9px 16px',
+                        borderRadius: 999,
+                        background: '#fafafa',
+                        border: 'none',
+                        color: '#09090b',
+                        fontSize: 12.5,
+                        fontWeight: 600,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Enable Touch ID
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {/* Cross-Device Cloud Sync Status */}
+            <div
+              style={{
+                padding: 20,
+                borderRadius: 14,
+                background: '#141417',
+                border: '1px solid #242429',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 12
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span style={{ fontSize: 14.5, fontWeight: 600, color: '#fafafa' }}>Encrypted cloud sync</span>
+                <button
+                  type="button"
+                  disabled={syncBusy || !signedIn}
+                  onClick={() => void handleSyncAccount()}
+                  style={{
+                    padding: '6px 13px',
+                    borderRadius: 999,
+                    background: '#1e1e24',
+                    border: '1px solid #2e2e36',
+                    color: '#e4e4e7',
+                    fontSize: 12,
+                    fontWeight: 500,
+                    cursor: 'pointer'
+                  }}
+                >
+                  {syncBusy ? 'Syncing...' : 'Sync now'}
+                </button>
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10 }}>
+                {[
+                  { title: 'API keys', ok: hasEncryptedKeysCloud, sub: hasEncryptedKeysCloud ? 'AES-256-GCM' : 'Pending' },
+                  { title: 'Layouts', ok: hasPrefsCloud || signedIn, sub: 'Synced' },
+                  { title: 'Portfolio', ok: hasPortfolioCloud || signedIn, sub: 'Synced' },
+                  { title: 'Avatar & SEC', ok: signedIn, sub: effectiveAvatar ? 'Custom photo' : 'Initials' }
+                ].map((c) => (
+                  <div
+                    key={c.title}
+                    style={{
+                      padding: '11px 12px',
+                      borderRadius: 10,
+                      background: '#0a0a0c',
+                      border: '1px solid #1f1f24'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600, color: '#f4f4f5' }}>
+                      <CheckCircle2 size={13} style={{ color: c.ok ? '#4ade80' : '#fbbf24' }} />
+                      {c.title}
+                    </div>
+                    <div style={{ fontSize: 11, color: '#71717a', marginTop: 3 }}>{c.sub}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== SUB-PAGE: API KEYS & DATA FEEDS ==================== */}
         {section === 'API_KEYS' && (
           <form onSubmit={handleSaveKeys} style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12 }}>
@@ -794,7 +1483,6 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
               )}
             </div>
 
-            {/* Clean Filter Pill Bar + Search */}
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
               <div
                 style={{
@@ -1012,15 +1700,15 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
           </form>
         )}
 
-        {/* ==================== SUB-PAGE 2: OWNER DEV MODE (Super Clean Release Publisher) ==================== */}
+        {/* ==================== SUB-PAGE: SIMPLIFIED OWNER DEV MODE (PUSH UPDATE) ==================== */}
         {section === 'DEV_MODE' && cloudProfile?.is_admin && (
           <form
             onSubmit={handleDevPublishRelease}
-            style={{ maxWidth: 760, display: 'flex', flexDirection: 'column', gap: 20 }}
+            style={{ maxWidth: 680, display: 'flex', flexDirection: 'column', gap: 20 }}
           >
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: '#fafafa' }}>Owner Dev Mode</h2>
+                <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: '#fafafa' }}>Push update</h2>
                 <span
                   style={{
                     fontSize: 11,
@@ -1031,12 +1719,11 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                     color: '#fde68a'
                   }}
                 >
-                  Admin only
+                  Owner only
                 </span>
               </div>
               <p style={{ margin: '5px 0 0', fontSize: 13, color: '#71717a' }}>
-                Push a mandatory update to every user. Anyone below the minimum version sees the 1-click Download &amp;
-                Replace screen immediately.
+                Require all users to update to the latest GitHub release in one click.
               </p>
             </div>
 
@@ -1051,85 +1738,56 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                 gap: 16
               }}
             >
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14 }}>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <span style={{ fontSize: 12, fontWeight: 500, color: '#a1a1aa' }}>Minimum required version</span>
-                  <input
-                    value={devMinVer}
-                    onChange={(e) => setDevMinVer(e.target.value)}
-                    placeholder={CLIENT_APP_VERSION}
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 9,
-                      background: '#0a0a0c',
-                      border: '1px solid #27272c',
-                      color: '#fafafa',
-                      fontSize: 13.5
-                    }}
-                  />
-                </label>
-
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <span style={{ fontSize: 12, fontWeight: 500, color: '#a1a1aa' }}>Latest version</span>
-                  <input
-                    value={devLatestVer}
-                    onChange={(e) => setDevLatestVer(e.target.value)}
-                    placeholder={CLIENT_APP_VERSION}
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 9,
-                      background: '#0a0a0c',
-                      border: '1px solid #27272c',
-                      color: '#fafafa',
-                      fontSize: 13.5
-                    }}
-                  />
-                </label>
-              </div>
-
+              {/* Single Clean Version Input + 1-Click Current Version Fill */}
               <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: 12, fontWeight: 500, color: '#a1a1aa' }}>Direct macOS .dmg link</span>
+                  <span style={{ fontSize: 12.5, fontWeight: 500, color: '#a1a1aa' }}>Version to push</span>
                   <button
                     type="button"
-                    onClick={() => setDevDownloadUrl(DEFAULT_GITHUB_DMG_URL)}
+                    onClick={() => {
+                      setDevVersion(CLIENT_APP_VERSION)
+                      setDevMinOverride('')
+                    }}
                     style={{
                       background: 'none',
                       border: 'none',
                       color: '#4ade80',
-                      fontSize: 11.5,
+                      fontSize: 12,
+                      fontWeight: 500,
                       cursor: 'pointer',
                       padding: 0
                     }}
                   >
-                    Use permanent GitHub link
+                    Use current (v{CLIENT_APP_VERSION})
                   </button>
                 </div>
                 <input
-                  value={devDownloadUrl}
-                  onChange={(e) => setDevDownloadUrl(e.target.value)}
-                  placeholder={DEFAULT_GITHUB_DMG_URL}
+                  value={devVersion}
+                  onChange={(e) => setDevVersion(e.target.value)}
+                  placeholder={CLIENT_APP_VERSION}
                   style={{
                     padding: '10px 12px',
-                    borderRadius: 9,
+                    borderRadius: 10,
                     background: '#0a0a0c',
                     border: '1px solid #27272c',
                     color: '#fafafa',
-                    fontSize: 13
+                    fontSize: 14,
+                    fontWeight: 600
                   }}
                 />
               </label>
 
+              {/* Clean Release Notes */}
               <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <span style={{ fontSize: 12, fontWeight: 500, color: '#a1a1aa' }}>What&apos;s new (shown on update screen)</span>
+                <span style={{ fontSize: 12.5, fontWeight: 500, color: '#a1a1aa' }}>What&apos;s new</span>
                 <textarea
                   rows={3}
                   value={devNotes}
                   onChange={(e) => setDevNotes(e.target.value)}
-                  placeholder="Short summary of new features & fixes..."
+                  placeholder="Short summary shown to users on the update screen..."
                   style={{
                     padding: '10px 12px',
-                    borderRadius: 9,
+                    borderRadius: 10,
                     background: '#0a0a0c',
                     border: '1px solid #27272c',
                     color: '#fafafa',
@@ -1139,11 +1797,11 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                 />
               </label>
 
-              {/* Collapsible Required Keys selector (hidden by default to stay super clean!) */}
+              {/* Collapsible Advanced Options (Custom DMG URL, Min Override, Required Keys) */}
               <div style={{ borderTop: '1px solid #202025', paddingTop: 14 }}>
                 <button
                   type="button"
-                  onClick={() => setShowReqKeysEditor((v) => !v)}
+                  onClick={() => setShowDevAdvanced((v) => !v)}
                   style={{
                     width: '100%',
                     display: 'flex',
@@ -1151,55 +1809,106 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                     justifyContent: 'space-between',
                     background: 'none',
                     border: 'none',
-                    color: '#d4d4d8',
-                    fontSize: 13,
+                    color: '#a1a1aa',
+                    fontSize: 12.5,
                     fontWeight: 500,
                     cursor: 'pointer',
                     padding: 0
                   }}
                 >
-                  <span>Required startup API keys ({devReqKeys.length} selected)</span>
+                  <span>Advanced options (download link &amp; required API keys)</span>
                   <ChevronDown
                     size={15}
                     style={{
                       color: '#71717a',
-                      transform: showReqKeysEditor ? 'rotate(180deg)' : 'none',
+                      transform: showDevAdvanced ? 'rotate(180deg)' : 'none',
                       transition: 'transform 140ms ease'
                     }}
                   />
                 </button>
 
-                {showReqKeysEditor && (
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7, marginTop: 12 }}>
-                    {registry
-                      .filter((r) => r.group !== 'AI_MODELS')
-                      .map((r) => {
-                        const checked = devReqKeys.includes(r.key)
-                        return (
-                          <button
-                            key={r.key}
-                            type="button"
-                            onClick={() =>
-                              setDevReqKeys((prev) =>
-                                prev.includes(r.key) ? prev.filter((x) => x !== r.key) : [...prev, r.key]
-                              )
-                            }
-                            style={{
-                              padding: '5px 12px',
-                              borderRadius: 999,
-                              fontSize: 12,
-                              fontWeight: 500,
-                              cursor: 'pointer',
-                              background: checked ? 'rgba(74, 222, 128, 0.14)' : '#1c1c21',
-                              border: `1px solid ${checked ? 'rgba(74, 222, 128, 0.45)' : '#2b2b32'}`,
-                              color: checked ? '#86efac' : '#a1a1aa'
-                            }}
-                          >
-                            {checked ? '✓ ' : '+ '}
-                            {r.label.split(' (')[0]}
-                          </button>
-                        )
-                      })}
+                {showDevAdvanced && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 14, marginTop: 14 }}>
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontSize: 12, color: '#a1a1aa' }}>Direct macOS .dmg link</span>
+                        <button
+                          type="button"
+                          onClick={() => setDevDownloadUrl(DEFAULT_GITHUB_DMG_URL)}
+                          style={{ background: 'none', border: 'none', color: '#4ade80', fontSize: 11.5, cursor: 'pointer', padding: 0 }}
+                        >
+                          Reset to GitHub latest
+                        </button>
+                      </div>
+                      <input
+                        value={devDownloadUrl}
+                        onChange={(e) => setDevDownloadUrl(e.target.value)}
+                        style={{
+                          padding: '9px 11px',
+                          borderRadius: 9,
+                          background: '#0a0a0c',
+                          border: '1px solid #27272c',
+                          color: '#fafafa',
+                          fontSize: 12.5
+                        }}
+                      />
+                    </label>
+
+                    <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <span style={{ fontSize: 12, color: '#a1a1aa' }}>
+                        Minimum required version override (leave blank to match pushed version)
+                      </span>
+                      <input
+                        value={devMinOverride}
+                        onChange={(e) => setDevMinOverride(e.target.value)}
+                        placeholder={`Same as ${devVersion || CLIENT_APP_VERSION}`}
+                        style={{
+                          padding: '9px 11px',
+                          borderRadius: 9,
+                          background: '#0a0a0c',
+                          border: '1px solid #27272c',
+                          color: '#fafafa',
+                          fontSize: 12.5
+                        }}
+                      />
+                    </label>
+
+                    <div>
+                      <div style={{ fontSize: 12, color: '#a1a1aa', marginBottom: 8 }}>
+                        Required startup API keys ({devReqKeys.length} selected)
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 7 }}>
+                        {registry
+                          .filter((r) => r.group !== 'AI_MODELS')
+                          .map((r) => {
+                            const checked = devReqKeys.includes(r.key)
+                            return (
+                              <button
+                                key={r.key}
+                                type="button"
+                                onClick={() =>
+                                  setDevReqKeys((prev) =>
+                                    prev.includes(r.key) ? prev.filter((x) => x !== r.key) : [...prev, r.key]
+                                  )
+                                }
+                                style={{
+                                  padding: '5px 12px',
+                                  borderRadius: 999,
+                                  fontSize: 12,
+                                  fontWeight: 500,
+                                  cursor: 'pointer',
+                                  background: checked ? 'rgba(74, 222, 128, 0.14)' : '#1c1c21',
+                                  border: `1px solid ${checked ? 'rgba(74, 222, 128, 0.45)' : '#2b2b32'}`,
+                                  color: checked ? '#86efac' : '#a1a1aa'
+                                }}
+                              >
+                                {checked ? '✓ ' : '+ '}
+                                {r.label.split(' (')[0]}
+                              </button>
+                            )
+                          })}
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>
@@ -1212,10 +1921,11 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
                   emitGatewayGate({
                     kind: 'UPDATE_REQUIRED',
                     currentVersion: CLIENT_APP_VERSION,
-                    minRequiredVersion: devMinVer || CLIENT_APP_VERSION,
-                    latestVersion: devLatestVer || devMinVer || CLIENT_APP_VERSION,
+                    minRequiredVersion: (devMinOverride || devVersion || CLIENT_APP_VERSION).trim(),
+                    latestVersion: (devVersion || CLIENT_APP_VERSION).trim(),
                     downloadUrl: devDownloadUrl || DEFAULT_GITHUB_DMG_URL,
-                    releaseNotes: devNotes || 'Preview of the mandatory 1-click update screen shown to users.'
+                    releaseNotes: devNotes || 'Clean matte OLED redesign, live Nasdaq/TSX earnings calendar, and faster quotes.',
+                    isPreview: true
                   })
                 }
                 style={{
@@ -1252,7 +1962,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
           </form>
         )}
 
-        {/* ==================== SUB-PAGE 3: DATA PROVIDERS + OPTIONAL GATEWAY ==================== */}
+        {/* ==================== SUB-PAGE: DATA PROVIDERS + OPTIONAL GATEWAY ==================== */}
         {section === 'PROVIDERS' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
             <div>
@@ -1306,7 +2016,7 @@ export const SettingsHubWorkspace: React.FC<SettingsHubWorkspaceProps> = ({
               })}
             </div>
 
-            {/* Collapsible Advanced Self-Hosted Gateway (never clutters main view) */}
+            {/* Collapsible Advanced Self-Hosted Gateway */}
             <div
               style={{
                 padding: 18,

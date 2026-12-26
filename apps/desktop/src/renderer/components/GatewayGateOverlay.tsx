@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react'
-import { Download } from 'lucide-react'
+import { ArrowRight, Download, ExternalLink, RefreshCw, ShieldAlert, X } from 'lucide-react'
 import {
   CLIENT_APP_VERSION,
+  emitGatewayGate,
   GatewayGateEvent,
   getBuildDefaultGatewayUrl,
   getGatewayConnection,
@@ -32,6 +33,8 @@ export const GatewayGateOverlay: React.FC<GatewayGateOverlayProps> = ({ gate, on
     message: string
   } | null>(null)
 
+  const isPreview = gate.kind === 'UPDATE_REQUIRED' && Boolean(gate.isPreview)
+
   useEffect(() => {
     const unsub = window.terminalBridge?.onUpdateProgress?.((prog) => {
       setUpdateProgress(prog)
@@ -45,12 +48,29 @@ export const GatewayGateOverlay: React.FC<GatewayGateOverlayProps> = ({ gate, on
     }
   }, [])
 
+  // Allow dismissing preview mode with Esc (real mandatory friend lockouts cannot be dismissed)
+  useEffect(() => {
+    if (!isPreview) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        emitGatewayGate({ kind: 'CLEAR' })
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [isPreview])
+
   const targetDownloadUrl =
     gate.kind === 'UPDATE_REQUIRED'
       ? gate.downloadUrl || 'https://github.com/DamianAI1234/OpenTerminal/releases/latest/download/OpenTerminal-arm64.dmg'
       : ''
 
   const handleAutoInstallUpdate = async (): Promise<void> => {
+    if (isPreview) {
+      setErrMsg('Preview mode — click Exit preview to return to Owner Dev Mode.')
+      return
+    }
     if (!window.terminalBridge?.installUpdate) {
       openExternal(targetDownloadUrl)
       return
@@ -62,13 +82,13 @@ export const GatewayGateOverlay: React.FC<GatewayGateOverlayProps> = ({ gate, on
       percent: 0,
       bytesLoaded: 0,
       bytesTotal: 0,
-      message: 'Starting automatic download & replacement...'
+      message: 'Connecting to GitHub Releases...'
     })
     try {
       await window.terminalBridge.installUpdate(targetDownloadUrl)
     } catch (err) {
       setInstallingUpdate(false)
-      setErrMsg(err instanceof Error ? err.message : 'Auto-install failed. Try Manual Download instead.')
+      setErrMsg(err instanceof Error ? err.message : 'Auto-install failed. Try Manual download instead.')
     }
   }
 
@@ -133,129 +153,175 @@ export const GatewayGateOverlay: React.FC<GatewayGateOverlayProps> = ({ gate, on
     <div
       role="dialog"
       aria-modal="true"
+      onClick={isPreview ? () => emitGatewayGate({ kind: 'CLEAR' }) : undefined}
       style={{
         position: 'fixed',
         inset: 0,
         zIndex: 99999,
-        background: 'rgba(3, 5, 9, 0.94)',
-        backdropFilter: 'blur(18px)',
-        WebkitBackdropFilter: 'blur(18px)',
+        background: 'rgba(6, 6, 8, 0.90)',
+        backdropFilter: 'blur(20px)',
+        WebkitBackdropFilter: 'blur(20px)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        padding: 24
+        padding: 24,
+        fontFamily: 'var(--font-sans, -apple-system, BlinkMacSystemFont, "Inter", sans-serif)'
       }}
     >
       {gate.kind === 'UPDATE_REQUIRED' ? (
         <div
+          onClick={(e) => e.stopPropagation()}
           style={{
             width: '100%',
-            maxWidth: 560,
-            background: 'linear-gradient(160deg, #0b1018 0%, #07090e 100%)',
-            border: '1px solid rgba(248, 113, 113, 0.45)',
-            boxShadow: '0 24px 80px rgba(0,0,0,0.75), 0 0 40px rgba(248, 113, 113, 0.14)',
-            borderRadius: 16,
-            padding: 28,
+            maxWidth: 480,
+            background: '#111114',
+            border: '1px solid #26262c',
+            boxShadow: '0 32px 96px rgba(0, 0, 0, 0.85)',
+            borderRadius: 20,
+            padding: '28px 28px 24px',
             display: 'flex',
             flexDirection: 'column',
-            gap: 16
+            gap: 18
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-            <span className="badge badge-red" style={{ fontSize: 10, padding: '4px 10px' }}>
-              ● MANDATORY UPDATE REQUIRED — TERMINAL LOCKED
-            </span>
-            {gate.keyRevision ? (
-              <span className="mono muted" style={{ fontSize: 10 }}>
-                SERVER KEY REV #{gate.keyRevision}
+          {/* Top Row: Minimal Icon + Optional Preview Exit Button */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div
+              style={{
+                width: 40,
+                height: 40,
+                borderRadius: 12,
+                background: '#1b1b20',
+                border: '1px solid #2a2a32',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: '#fafafa'
+              }}
+            >
+              <Download size={18} />
+            </div>
+
+            {isPreview ? (
+              <button
+                type="button"
+                onClick={() => emitGatewayGate({ kind: 'CLEAR' })}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '6px 13px',
+                  borderRadius: 999,
+                  background: '#1c1c21',
+                  border: '1px solid #2e2e36',
+                  color: '#e4e4e7',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  cursor: 'pointer'
+                }}
+              >
+                Exit preview
+                <X size={13} />
+              </button>
+            ) : (
+              <span
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  padding: '4px 10px',
+                  borderRadius: 999,
+                  background: '#1a1a1f',
+                  border: '1px solid #2a2a32',
+                  color: '#a1a1aa'
+                }}
+              >
+                Update required
               </span>
-            ) : null}
+            )}
           </div>
 
+          {/* Title & Subtitle */}
           <div>
-            <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: '#f8fafc', letterSpacing: '-0.02em' }}>
-              Update OpenTerminal to Continue
+            <h2 style={{ margin: 0, fontSize: 21, fontWeight: 700, color: '#fafafa', letterSpacing: '-0.025em' }}>
+              Update OpenTerminal
             </h2>
-            <p className="muted" style={{ margin: '6px 0 0', fontSize: 12.5, lineHeight: 1.55 }}>
-              The terminal administrator has pushed a required update and synced server feeds. Older desktop builds are
-              locked until you install the latest macOS release.
+            <p style={{ margin: '6px 0 0', fontSize: 13.5, color: '#8e8e93', lineHeight: 1.55 }}>
+              A newer release is required to continue. Click below to download and replace the app automatically.
             </p>
           </div>
 
+          {/* Clean Version Pill Transition */}
           <div
             style={{
-              display: 'grid',
-              gridTemplateColumns: '1fr 1fr',
-              gap: 10,
-              padding: 12,
-              background: 'rgba(255,255,255,0.025)',
-              border: '1px solid rgba(255,255,255,0.07)',
-              borderRadius: 10
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '13px 16px',
+              background: '#0a0a0c',
+              border: '1px solid #1f1f24',
+              borderRadius: 12
             }}
           >
             <div>
-              <div className="mono muted" style={{ fontSize: 9.5 }}>
-                YOUR INSTALLED VERSION
-              </div>
-              <div className="mono neg" style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>
+              <div style={{ fontSize: 11, color: '#71717a' }}>Installed</div>
+              <div className="mono" style={{ fontSize: 16, fontWeight: 600, color: '#a1a1aa', marginTop: 2 }}>
                 v{gate.currentVersion || CLIENT_APP_VERSION}
               </div>
             </div>
-            <div>
-              <div className="mono muted" style={{ fontSize: 9.5 }}>
-                REQUIRED VERSION
-              </div>
-              <div className="mono pos" style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>
-                v{gate.minRequiredVersion}
+            <ArrowRight size={16} style={{ color: '#52525b' }} />
+            <div style={{ textAlign: 'right' }}>
+              <div style={{ fontSize: 11, color: '#71717a' }}>New version</div>
+              <div className="mono" style={{ fontSize: 16, fontWeight: 700, color: '#4ade80', marginTop: 2 }}>
+                v{gate.latestVersion || gate.minRequiredVersion}
               </div>
             </div>
           </div>
 
+          {/* Clean Release Notes */}
           {gate.releaseNotes ? (
             <div
               style={{
-                padding: '10px 12px',
-                background: 'rgba(56, 189, 248, 0.05)',
-                border: '1px solid rgba(56, 189, 248, 0.2)',
-                borderRadius: 10
+                padding: '12px 14px',
+                background: '#0a0a0c',
+                border: '1px solid #1f1f24',
+                borderRadius: 12
               }}
             >
-              <div className="mono cyan" style={{ fontSize: 9.5, fontWeight: 700, marginBottom: 4 }}>
-                WHAT&apos;S IN v{gate.latestVersion || gate.minRequiredVersion}
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: '#a1a1aa', marginBottom: 5 }}>
+                What&apos;s new
               </div>
-              <div style={{ fontSize: 11.5, color: '#e2e8f0', lineHeight: 1.5, whiteSpace: 'pre-wrap' }}>
+              <div style={{ fontSize: 12.5, color: '#d4d4d8', lineHeight: 1.55, whiteSpace: 'pre-wrap' }}>
                 {gate.releaseNotes}
               </div>
             </div>
           ) : null}
 
+          {/* Clean Live Progress Bar */}
           {updateProgress && (
             <div
               style={{
-                padding: '10px 12px',
-                borderRadius: 10,
-                background: 'rgba(46, 232, 165, 0.06)',
-                border: '1px solid rgba(46, 232, 165, 0.28)',
+                padding: '12px 14px',
+                borderRadius: 12,
+                background: '#0a0a0c',
+                border: '1px solid #27272e',
                 display: 'flex',
                 flexDirection: 'column',
-                gap: 6
+                gap: 8
               }}
             >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span className="mono" style={{ fontSize: 10.5, color: '#e2e8f0', fontWeight: 600 }}>
-                  {updateProgress.message}
-                </span>
-                <span className="mono pos" style={{ fontSize: 10.5, fontWeight: 700 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                <span style={{ fontSize: 12, color: '#e4e4e7', fontWeight: 500 }}>{updateProgress.message}</span>
+                <span className="mono" style={{ fontSize: 12, fontWeight: 700, color: '#4ade80' }}>
                   {updateProgress.percent}%
                 </span>
               </div>
-              <div style={{ height: 6, borderRadius: 99, background: 'rgba(255,255,255,0.09)', overflow: 'hidden' }}>
+              <div style={{ height: 5, borderRadius: 99, background: '#1e1e24', overflow: 'hidden' }}>
                 <div
                   style={{
                     width: `${Math.max(4, updateProgress.percent)}%`,
                     height: '100%',
                     borderRadius: 99,
-                    background: 'linear-gradient(90deg, #2ee8a5, #38bdf8)',
+                    background: '#4ade80',
                     transition: 'width 180ms ease'
                   }}
                 />
@@ -264,52 +330,79 @@ export const GatewayGateOverlay: React.FC<GatewayGateOverlayProps> = ({ gate, on
           )}
 
           {errMsg && (
-            <div className="mono neg" style={{ fontSize: 11, padding: '7px 10px', borderRadius: 8, background: 'rgba(248,113,113,0.08)' }}>
+            <div
+              style={{
+                fontSize: 12,
+                color: '#fca5a5',
+                padding: '9px 12px',
+                borderRadius: 10,
+                background: 'rgba(248, 113, 113, 0.08)',
+                border: '1px solid rgba(248, 113, 113, 0.25)'
+              }}
+            >
               {errMsg}
             </div>
           )}
 
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+          {/* Primary Full-Width Crisp White CTA Button */}
+          <button
+            type="button"
+            disabled={installingUpdate || busy}
+            onClick={handleAutoInstallUpdate}
+            style={{
+              width: '100%',
+              padding: '12px 18px',
+              borderRadius: 999,
+              background: '#fafafa',
+              border: 'none',
+              color: '#09090b',
+              fontSize: 13.5,
+              fontWeight: 700,
+              cursor: installingUpdate || busy ? 'default' : 'pointer',
+              opacity: installingUpdate || busy ? 0.72 : 1,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 8
+            }}
+          >
+            <Download size={15} />
+            {installingUpdate
+              ? 'Installing & relaunching...'
+              : `Download & install v${gate.latestVersion || gate.minRequiredVersion}`}
+          </button>
+
+          {/* Subtle Secondary Actions Row */}
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', paddingTop: 2 }}>
             <button
               type="button"
-              className="terminal-btn active"
-              disabled={installingUpdate || busy}
-              style={{
-                flex: 1,
-                padding: '10px 16px',
-                fontSize: 12.5,
-                fontWeight: 700,
-                background: 'linear-gradient(90deg, rgba(46,232,165,0.22), rgba(56,189,248,0.22))',
-                borderColor: 'rgba(46,232,165,0.55)',
-                color: '#f8fafc',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: 7
-              }}
-              onClick={handleAutoInstallUpdate}
-            >
-              <Download size={14} />
-              {installingUpdate
-                ? 'Installing & Replacing OpenTerminal.app...'
-                : `1-Click Download & Replace (v${gate.latestVersion || gate.minRequiredVersion})`}
-            </button>
-            <button
-              type="button"
-              className="terminal-btn"
-              style={{ padding: '10px 12px', fontSize: 11 }}
               disabled={installingUpdate}
               onClick={() => openExternal(targetDownloadUrl)}
-              title="Open .dmg download directly in your browser"
+              style={{
+                background: 'none',
+                border: 'none',
+                color: '#8e8e93',
+                fontSize: 12,
+                fontWeight: 500,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: 0
+              }}
             >
-              Manual .dmg ↗
+              Manual download
+              <ExternalLink size={12} />
             </button>
+
             <button
               type="button"
-              className="terminal-btn"
-              style={{ padding: '10px 12px', fontSize: 11 }}
               disabled={busy || installingUpdate}
               onClick={async () => {
+                if (isPreview) {
+                  emitGatewayGate({ kind: 'CLEAR' })
+                  return
+                }
                 setBusy(true)
                 try {
                   await onRecheck()
@@ -317,14 +410,26 @@ export const GatewayGateOverlay: React.FC<GatewayGateOverlayProps> = ({ gate, on
                   setBusy(false)
                 }
               }}
+              style={{
+                background: 'none',
+                border: 'none',
+                color: '#8e8e93',
+                fontSize: 12,
+                fontWeight: 500,
+                cursor: 'pointer',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: 0
+              }}
             >
-              {busy ? 'Checking...' : '↻ Re-Check'}
+              <RefreshCw size={12} />
+              {busy ? 'Checking...' : 'Check again'}
             </button>
           </div>
 
-          <div className="mono muted" style={{ fontSize: 10, lineHeight: 1.45 }}>
-            Automatically overwrites <code>/Applications/OpenTerminal.app</code> cleanly (zero duplicates) and
-            relaunches. Your account, API keys, layouts, and portfolio stay preserved.
+          <div style={{ fontSize: 11.5, color: '#52525b', lineHeight: 1.45, textAlign: 'center' }}>
+            Replaces OpenTerminal in Applications cleanly with zero duplicates. Your account, keys, and layouts stay saved.
           </div>
         </div>
       ) : (
@@ -332,71 +437,90 @@ export const GatewayGateOverlay: React.FC<GatewayGateOverlayProps> = ({ gate, on
           onSubmit={handleConnect}
           style={{
             width: '100%',
-            maxWidth: 480,
-            background: 'linear-gradient(160deg, #0b1018 0%, #07090e 100%)',
-            border: `1px solid ${gate.revoked ? 'rgba(248, 113, 113, 0.45)' : 'rgba(46, 232, 165, 0.35)'}`,
-            boxShadow: '0 24px 80px rgba(0,0,0,0.75)',
-            borderRadius: 16,
+            maxWidth: 460,
+            background: '#111114',
+            border: '1px solid #26262c',
+            boxShadow: '0 32px 96px rgba(0, 0, 0, 0.85)',
+            borderRadius: 20,
             padding: 28,
             display: 'flex',
             flexDirection: 'column',
-            gap: 14
+            gap: 16
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span className={`badge ${gate.revoked ? 'badge-red' : 'badge-green'}`} style={{ fontSize: 10 }}>
-              {gate.revoked ? '● INVITE CODE REVOKED' : '● OPEN TERMINAL CLOUD GATEWAY'}
-            </span>
-            <span className="mono muted" style={{ fontSize: 10 }}>
+            <div
+              style={{
+                width: 38,
+                height: 38,
+                borderRadius: 11,
+                background: '#1b1b20',
+                border: '1px solid #2a2a32',
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                color: gate.revoked ? '#f87171' : '#4ade80'
+              }}
+            >
+              <ShieldAlert size={18} />
+            </div>
+            <span className="mono" style={{ fontSize: 11, color: '#71717a' }}>
               v{CLIENT_APP_VERSION}
             </span>
           </div>
 
           <div>
-            <h2 style={{ margin: 0, fontSize: 19, fontWeight: 700, color: '#f8fafc' }}>
-              Enter Your Access Invite Code
+            <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, color: '#fafafa' }}>
+              {gate.revoked ? 'Access revoked' : 'Enter invite code'}
             </h2>
-            <p className="muted" style={{ margin: '5px 0 0', fontSize: 12, lineHeight: 1.5 }}>
-              {gate.detail ||
-                'Connect to the private OpenTerminal Gateway server to stream live feeds, AI research, and synced server APIs.'}
+            <p style={{ margin: '5px 0 0', fontSize: 13, color: '#8e8e93', lineHeight: 1.5 }}>
+              {gate.detail || 'Connect to your OpenTerminal Cloud Gateway server to unlock live feeds.'}
             </p>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              <span className="mono muted" style={{ fontSize: 10 }}>
-                CLOUD GATEWAY SERVER URL
-              </span>
+              <span style={{ fontSize: 12, color: '#a1a1aa' }}>Gateway URL</span>
               <input
-                className="input-dark"
-                style={{ padding: '8px 10px', fontSize: 12 }}
                 type="url"
                 placeholder="https://your-openterminal-server.up.railway.app"
                 value={serverUrl}
                 onChange={(e) => setServerUrl(e.target.value)}
                 required
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  background: '#0a0a0c',
+                  border: '1px solid #27272c',
+                  color: '#fafafa',
+                  fontSize: 13
+                }}
               />
             </label>
 
             <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              <span className="mono muted" style={{ fontSize: 10 }}>
-                INVITE CODE (OR ADMIN TOKEN)
-              </span>
+              <span style={{ fontSize: 12, color: '#a1a1aa' }}>Invite code</span>
               <input
-                className="input-dark"
-                style={{ padding: '8px 10px', fontSize: 12 }}
                 type="password"
                 placeholder="ot_usr_..."
                 value={inviteToken}
                 onChange={(e) => setInviteToken(e.target.value)}
                 autoFocus
                 required
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 10,
+                  background: '#0a0a0c',
+                  border: '1px solid #27272c',
+                  color: '#fafafa',
+                  fontSize: 13
+                }}
               />
             </label>
           </div>
 
           {errMsg ? (
-            <div className="mono neg" style={{ fontSize: 11, padding: '6px 9px', borderRadius: 6, background: 'rgba(248,113,113,0.08)' }}>
+            <div style={{ fontSize: 12, color: '#fca5a5', padding: '8px 11px', borderRadius: 9, background: 'rgba(248,113,113,0.08)' }}>
               {errMsg}
             </div>
           ) : null}
@@ -404,21 +528,37 @@ export const GatewayGateOverlay: React.FC<GatewayGateOverlayProps> = ({ gate, on
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 2 }}>
             <button
               type="submit"
-              className="terminal-btn active"
-              style={{ flex: 1, padding: '9px 16px', fontSize: 12, fontWeight: 700 }}
               disabled={busy}
+              style={{
+                flex: 1,
+                padding: '11px 16px',
+                borderRadius: 999,
+                background: '#fafafa',
+                border: 'none',
+                color: '#09090b',
+                fontSize: 13,
+                fontWeight: 700,
+                cursor: 'pointer'
+              }}
             >
-              {busy ? 'Verifying Access...' : 'Connect & Unlock Terminal →'}
+              {busy ? 'Verifying...' : 'Connect'}
             </button>
             {!buildDefaultUrl && (
               <button
                 type="button"
-                className="terminal-btn"
-                style={{ padding: '9px 12px', fontSize: 11 }}
                 disabled={busy}
                 onClick={handleUseLocal}
+                style={{
+                  padding: '11px 14px',
+                  borderRadius: 999,
+                  background: '#1c1c21',
+                  border: '1px solid #2b2b32',
+                  color: '#e4e4e7',
+                  fontSize: 12.5,
+                  cursor: 'pointer'
+                }}
               >
-                Use Local Engine
+                Use local
               </button>
             )}
           </div>

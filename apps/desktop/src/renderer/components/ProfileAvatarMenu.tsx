@@ -52,8 +52,8 @@ export const ProfileAvatarMenu: React.FC<ProfileAvatarMenuProps> = ({
       type="button"
       title={
         signedIn && profile
-          ? `${profile.first_name || profile.email}${profile.is_admin ? ' (Owner Dev Mode)' : ''} — Open Profile & Account`
-          : 'Sign In / Profile Account'
+          ? `${profile.first_name || profile.email}${profile.is_admin ? ' (Owner)' : ''} — Profile & Settings`
+          : 'Sign In / Settings'
       }
       onClick={() => {
         if (!signedIn) onRequestSignIn()

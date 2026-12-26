@@ -58,7 +58,6 @@ import { NewsIntelWorkspace } from './modules/NewsIntelWorkspace'
 import { NewsSystemDesk } from './modules/NewsSystemDesk'
 import { OptionsStrategyWorkspace } from './modules/OptionsStrategyWorkspace'
 import { PortfolioRiskWorkspace } from './modules/PortfolioRiskWorkspace'
-import { ProfileAccountWorkspace } from './modules/ProfileAccountWorkspace'
 import { RatiosAnalysisWorkspace } from './modules/RatiosAnalysisWorkspace'
 import { SettingsHubWorkspace } from './modules/SettingsHubWorkspace'
 import { ValuationModelSubTab, ValuationModelsWorkspace } from './modules/ValuationModelsWorkspace'
@@ -76,7 +75,6 @@ type WorkspaceTabId =
   | 'NEWS'
   | 'PORTFOLIO'
   | 'BACKTEST'
-  | 'SETTINGS'
 
 const PRIMARY_WORKSPACES: Array<{ id: WorkspaceTabId; label: string }> = [
   { id: 'MARKETS', label: 'Markets' },
@@ -90,8 +88,7 @@ const PRIMARY_WORKSPACES: Array<{ id: WorkspaceTabId; label: string }> = [
   { id: 'MACRO', label: 'Macro & Fed' },
   { id: 'NEWS', label: 'News & Consensus' },
   { id: 'PORTFOLIO', label: 'Portfolio' },
-  { id: 'BACKTEST', label: 'Backtest Lab' },
-  { id: 'SETTINGS', label: 'Settings' }
+  { id: 'BACKTEST', label: 'Backtest Lab' }
 ]
 
 const COMPANY_AWARE_TABS = new Set<WorkspaceTabId>([
@@ -141,8 +138,6 @@ function mnemonicToWorkspace(m: ModuleMnemonic): WorkspaceTabId {
       return 'BACKTEST'
     case 'PORT':
       return 'PORTFOLIO'
-    case 'KEYS':
-      return 'SETTINGS'
     default:
       return 'MARKETS'
   }
@@ -593,6 +588,13 @@ export const App: React.FC = () => {
       setCmdHighlightIdx(-1)
       return
     }
+    if (parsed.mnemonic === 'KEYS') {
+      setProfileScreenOpen(true)
+      setCmdText('')
+      setCmdOpen(false)
+      setCmdHighlightIdx(-1)
+      return
+    }
     setSubModeNonce((n) => n + 1)
     activateTab(mnemonicToWorkspace(parsed.mnemonic))
     setCmdText('')
@@ -874,13 +876,6 @@ export const App: React.FC = () => {
               }}
             />
           </div>
-        )
-      case 'SETTINGS':
-        return (
-          <SettingsHubWorkspace
-            isActive={isVisible}
-            onOpenProfile={() => setProfileScreenOpen(true)}
-          />
         )
       default:
         return null
@@ -1186,15 +1181,15 @@ export const App: React.FC = () => {
         </div>
       </div>
 
-      {/* Main Workspace Viewport (Dedicated Profile Screen + Keep-Alive Dashboard Tabs So Charts Never Reload!) */}
+      {/* Main Workspace Viewport (Unified Profile & Settings Screen + Keep-Alive Dashboard Tabs) */}
       <main className="workspace-main">
         {profileScreenOpen && !isPopout && (
-          <div style={{ flex: 1, height: '100%', minHeight: 0, overflow: 'auto', background: 'var(--bg-void)' }}>
-            <ProfileAccountWorkspace
+          <div style={{ flex: 1, height: '100%', minHeight: 0, overflow: 'auto', background: '#09090b' }}>
+            <SettingsHubWorkspace
+              isActive={true}
               profile={cloudProfile}
               signedIn={cloudSignedIn}
               onBack={() => setProfileScreenOpen(false)}
-              onOpenSettings={() => activateTab('SETTINGS')}
               onRequestSignIn={() => {
                 setProfileScreenOpen(false)
                 setCloudSignedIn(false)

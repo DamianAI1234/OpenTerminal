@@ -1,8 +1,8 @@
 {
-  "min_required_version": "2.18.1",
-  "latest_version": "2.18.1",
+  "min_required_version": "2.18.2",
+  "latest_version": "2.18.2",
   "download_url": "https://github.com/DamianAI1234/OpenTerminal/releases/latest/download/OpenTerminal-arm64.dmg",
-  "release_notes": "OpenTerminal v2.18.1: Clean Matte OLED Settings Hub & Owner Dev Mode Redesign, Matte OLED Earnings Calendar (Nasdaq/Zacks + TSX), 185/185 Equities Heatmap Fix & Auto-Prompt Touch ID.",
+  "release_notes": "OpenTerminal v2.18.2: Unified Profile & Matte OLED Settings Hub, Redesigned Push Update Screen & Preview, Clean Earnings Calendar (Nasdaq/Zacks + TSX), 185/185 Equities Heatmap & Auto-Prompt Touch ID.",
   "required_keys": [
     "FRED_API_KEY",
     "FINNHUB_API_KEY",
