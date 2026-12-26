@@ -60,6 +60,7 @@ import { OptionsStrategyWorkspace } from './modules/OptionsStrategyWorkspace'
 import { PortfolioRiskWorkspace } from './modules/PortfolioRiskWorkspace'
 import { ProfileAccountWorkspace } from './modules/ProfileAccountWorkspace'
 import { RatiosAnalysisWorkspace } from './modules/RatiosAnalysisWorkspace'
+import { SettingsHubWorkspace } from './modules/SettingsHubWorkspace'
 import { ValuationModelSubTab, ValuationModelsWorkspace } from './modules/ValuationModelsWorkspace'
 
 type WorkspaceTabId =
@@ -876,9 +877,16 @@ export const App: React.FC = () => {
         )
       case 'SETTINGS':
         return (
-          <div style={{ padding: 8 }}>
-            <NewsSystemDesk mode="KEYS" symbol={symbol} isActive={isVisible} />
-          </div>
+          <SettingsHubWorkspace
+            isActive={isVisible}
+            linkGroup={linkGroup}
+            onChangeLinkGroup={(next) => {
+              userInteractedRef.current = true
+              setLinkGroup(next)
+              if (!isPopout) updatePreferences({ linkGroup: next })
+            }}
+            onOpenProfile={() => setProfileScreenOpen(true)}
+          />
         )
       default:
         return null
