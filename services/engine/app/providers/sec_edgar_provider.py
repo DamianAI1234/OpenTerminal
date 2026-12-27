@@ -57,6 +57,91 @@ XBRL_CONCEPT_CANDIDATES: dict[str, list[str]] = {
 }
 
 
+_INTL_SUFFIX_RE = __import__("re").compile(r"\.(TO|V|NE|CN|TSX|L|DE|PA|AS|SW|AX|HK|T|CO|ST|OL|MI|MC|BR|WA)$", __import__("re").IGNORECASE)
+
+# Verified Canadian TSX & International -> US SEC EDGAR dual-listed ticker aliases
+# (Prevents false matches like L.TO Loblaw -> L Loews, T.TO TELUS -> T AT&T, NA.TO -> NA Nano Labs)
+_VERIFIED_DUAL_LISTED_SEC_MAP: dict[str, str] = {
+    "SHOP.TO": "SHOP",
+    "RY.TO": "RY",
+    "TD.TO": "TD",
+    "BMO.TO": "BMO",
+    "BNS.TO": "BNS",
+    "CM.TO": "CM",
+    "ENB.TO": "ENB",
+    "CNQ.TO": "CNQ",
+    "SU.TO": "SU",
+    "CP.TO": "CP",
+    "CNR.TO": "CNI",
+    "BCE.TO": "BCE",
+    "T.TO": "TU",
+    "NTR.TO": "NTR",
+    "AEM.TO": "AEM",
+    "FNV.TO": "FNV",
+    "WPM.TO": "WPM",
+    "TRI.TO": "TRI",
+    "BN.TO": "BN",
+    "BAM.TO": "BAM",
+    "QSR.TO": "QSR",
+    "MFC.TO": "MFC",
+    "SLF.TO": "SLF",
+    "WCN.TO": "WCN",
+    "OTEX.TO": "OTEX",
+    "CVE.TO": "CVE",
+    "FTS.TO": "FTS",
+    "TRP.TO": "TRP",
+    "PPL.TO": "PBA",
+    "IMO.TO": "IMO",
+    "MG.TO": "MGA",
+    "CCO.TO": "CCJ",
+    "GIB-A.TO": "GIB",
+    "GIB.A.TO": "GIB",
+    "RCI-B.TO": "RCI",
+    "RCI.B.TO": "RCI",
+    "TECK-B.TO": "TECK",
+    "TECK.B.TO": "TECK",
+    "BIP-UN.TO": "BIP",
+    "BEP-UN.TO": "BEP",
+    "ABX.TO": "GOLD",
+    "K.TO": "KGC",
+    "BB.TO": "BB",
+    "LSPD.TO": "LSPD",
+    "CLS.TO": "CLS",
+    "GIL.TO": "GIL",
+    "DOO.TO": "DOOO",
+    "GOOS.TO": "GOOS",
+    "TFII.TO": "TFII",
+    "STN.TO": "STN",
+    "FSV.TO": "FSV",
+    "CIGI.TO": "CIGI",
+    "PAAS.TO": "PAAS",
+    "GFL.TO": "GFL",
+    "BHC.TO": "BHC",
+    "NVO.CO": "NVO",
+    "ASML.AS": "ASML",
+    "SAP.DE": "SAP",
+    "AZN.L": "AZN",
+    "SHEL.L": "SHEL",
+    "BP.L": "BP",
+    "HSBA.L": "HSBC",
+    "ULVR.L": "UL",
+    "GSK.L": "GSK",
+    "RIO.L": "RIO",
+    "BHP.AX": "BHP",
+}
+
+
+def _company_name_tokens(name: str) -> set[str]:
+    import re as _re
+    cleaned = _re.sub(r"[^a-z0-9\s]+", " ", (name or "").lower())
+    stop = {
+        "inc", "incorporated", "corp", "corporation", "ltd", "limited", "co", "company",
+        "plc", "nv", "sa", "ag", "se", "group", "holdings", "holding", "the", "of", "and",
+        "class", "common", "shares", "adr", "ads", "new", "international", "intl",
+    }
+    return {t for t in cleaned.split() if len(t) > 1 and t not in stop}
+
+
 class SecEdgarProvider(FundamentalsMaProvider):
     provider_name = "sec_edgar"
 
@@ -82,20 +167,17 @@ class SecEdgarProvider(FundamentalsMaProvider):
         resp.raise_for_status()
         return resp
 
-    def resolve_cik(self, symbol: str) -> tuple[str | None, str | None]:
-        sym = symbol.upper().replace(".", "-")
+    def _ensure_ticker_map_loaded(self) -> None:
         with self._lock:
-            if sym in self._ticker_to_cik:
-                return self._ticker_to_cik[sym]
-            if not self._ticker_to_cik:
-                # First check persistent DuckDB cache (valid 7 days) so SEC ticker map loads in <2ms
-                cached = self.warehouse.get_snapshot("sec:company_tickers_map")
-                if cached is not None and cached[1] <= 86400 * 7 and isinstance(cached[0], dict):
-                    self._ticker_to_cik = {
-                        k: (v[0], v[1]) for k, v in cached[0].items() if isinstance(v, list) and len(v) == 2
-                    }
             if self._ticker_to_cik:
-                return self._ticker_to_cik.get(sym, (None, None))
+                return
+            cached = self.warehouse.get_snapshot("sec:company_tickers_map")
+            if cached is not None and cached[1] <= 86400 * 7 and isinstance(cached[0], dict):
+                self._ticker_to_cik = {
+                    k: (v[0], v[1]) for k, v in cached[0].items() if isinstance(v, list) and len(v) == 2
+                }
+                if self._ticker_to_cik:
+                    return
         try:
             resp = self._sec_get("https://www.sec.gov/files/company_tickers.json")
             payload = resp.json()
@@ -115,8 +197,75 @@ class SecEdgarProvider(FundamentalsMaProvider):
                 )
         except Exception:
             pass
+
+    def resolve_cik(self, symbol: str) -> tuple[str | None, str | None]:
+        raw = symbol.strip().upper()
+        self._ensure_ticker_map_loaded()
+
+        # 1. Exact US ticker or US share class (e.g. BRK.B -> BRK-B)
+        direct_sym = raw.replace(".", "-")
         with self._lock:
-            return self._ticker_to_cik.get(sym, (None, None))
+            if direct_sym in self._ticker_to_cik:
+                return self._ticker_to_cik[direct_sym]
+            if raw in self._ticker_to_cik:
+                return self._ticker_to_cik[raw]
+
+        # 2. Verified Canadian TSX / International dual-listed SEC alias (e.g. SHOP.TO -> SHOP, CNR.TO -> CNI)
+        aliased = _VERIFIED_DUAL_LISTED_SEC_MAP.get(raw)
+        if aliased:
+            with self._lock:
+                hit = self._ticker_to_cik.get(aliased)
+                if hit:
+                    return hit
+
+        # 3. Safe company-name-verified lookup for any other suffixed international ticker (e.g. XYZ.TO)
+        # Checks DuckDB cache first so yfinance is never called repeatedly for non-SEC stocks like DOL.TO
+        if _INTL_SUFFIX_RE.search(raw):
+            alias_ckey = f"sec:intl_cik_resolve:v1:{raw}"
+            cached_alias = self.warehouse.get_snapshot(alias_ckey)
+            if cached_alias is not None and cached_alias[1] <= 86400 * 14 and isinstance(cached_alias[0], dict):
+                c_cik = cached_alias[0].get("cik")
+                c_name = cached_alias[0].get("name")
+                return (c_cik, c_name)
+
+            resolved: tuple[str | None, str | None] = (None, None)
+            try:
+                info = yf.Ticker(raw).info or {}
+                yf_name = str(info.get("longName") or info.get("shortName") or "").strip()
+                yf_toks = _company_name_tokens(yf_name)
+                if yf_toks:
+                    base = _INTL_SUFFIX_RE.sub("", raw)
+                    base_clean = base.split("-")[0].split(".")[0]
+                    with self._lock:
+                        # First check stripped base ticker if company names genuinely match
+                        for cand in (base, base_clean):
+                            hit = self._ticker_to_cik.get(cand)
+                            if hit:
+                                sec_toks = _company_name_tokens(hit[1])
+                                if sec_toks and len(yf_toks & sec_toks) >= 1 and (
+                                    len(yf_toks & sec_toks) / min(len(yf_toks), len(sec_toks)) >= 0.5
+                                ):
+                                    resolved = hit
+                                    break
+                        # Otherwise search exact strong company-name match across SEC issuers (catches different US ticker!)
+                        if not resolved[0] and len(yf_toks) >= 2:
+                            best_score = 0.0
+                            for _tkr, (c_cik, c_title) in self._ticker_to_cik.items():
+                                sec_toks = _company_name_tokens(c_title)
+                                if not sec_toks:
+                                    continue
+                                inter = len(yf_toks & sec_toks)
+                                union = len(yf_toks | sec_toks)
+                                sim = inter / union if union else 0.0
+                                if inter >= 2 and sim >= 0.72 and sim > best_score:
+                                    best_score = sim
+                                    resolved = (c_cik, c_title)
+            except Exception:
+                pass
+            self.warehouse.put_snapshot(alias_ckey, {"cik": resolved[0], "name": resolved[1]})
+            return resolved
+
+        return (None, None)
 
     def _archive_sec_statements_to_duckdb(self, symbol: str, parsed: dict[str, Any]) -> None:
         """Persist up to 20+ years of annual 10-K & quarterly 10-Q SEC metrics into DuckDB for backtesting."""

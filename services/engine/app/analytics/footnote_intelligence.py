@@ -25,7 +25,7 @@ import requests
 
 from app.db.warehouse import WarehouseManager
 
-INTEL_SCHEMA_VERSION = 1
+INTEL_SCHEMA_VERSION = 2
 
 _CORE_LINE_ITEM_KEYS: tuple[str, ...] = (
     "total_revenue",
@@ -892,7 +892,7 @@ Cite ONLY verified figures from the filing. Output COMPACT JSON (minimal whitesp
     }
   }
 }
-Summarize the top 10–12 most material notes (include any newly added notes and Revenue, Segments, PP&E/CapEx, Debt, Commitments/Leases, SBC, M&A/Goodwill, Intangibles, Taxes, Inventory). Keep 1–2 money_moves per note."""
+Summarize ALL extracted notes (up to 20 notes, prioritizing any newly added notes plus Policies, Revenue, Segments, PP&E/CapEx, Debt, Commitments/Leases, SBC, M&A/Goodwill, Intangibles, Taxes, Inventory). Keep each `tldr` <= 28 words, `why_it_matters` <= 20 words, and 1–2 `money_moves` per note."""
 
 
 _LINE_ITEMS_SYSTEM_PROMPT = """You are a forensic accounting analyst pairing SEC 10-K / 10-Q Footnotes directly to Financial Statement line items with exact +/- Dollar Bridges and 3-Statement Ripples.
@@ -1109,4 +1109,184 @@ def explain_single_statement_row(
         "provider": "QUANT_LOCAL",
         "model": "deterministic-sec-footnotes-v1",
         "cache_hit": "FALLBACK_LOCAL",
+    }
+
+
+def build_nonsec_statement_bundle(
+    symbol: str,
+    sec_3stmt_bundle: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """
+    Build a structured Statement Intelligence bundle for international / non-SEC companies
+    (e.g., pure TSX filers like DOL.TO, CSU.TO, L.TO, NA.TO or 40-F filings without iXBRL notes)
+    directly from their audited Yahoo/FMP 3-Statement Financials & profile so NO ticker is a dead end.
+    """
+    sym = symbol.strip().upper()
+    snap = build_statement_snapshot(sec_3stmt_bundle, prefer_quarterly=False)
+    prof = (sec_3stmt_bundle or {}).get("profile") or {}
+    entity = str((sec_3stmt_bundle or {}).get("entity_name") or prof.get("name") or sym)
+    latest_period = next((s["latest_period"] for s in snap.values() if s.get("latest_period")), "")
+    prior_period = next((s["prior_period"] for s in snap.values() if s.get("prior_period")), "")
+
+    if not snap:
+        return {
+            "symbol": sym,
+            "status": "UNAVAILABLE",
+            "reason": f"No SEC filings or financial statements were returned for {sym}.",
+            "cik": None,
+            "entity_name": entity,
+            "active_filing": None,
+            "available_filings": [],
+            "notes": [],
+            "row_note_map": {},
+            "filing_diff": {"available": False, "added_notes": [], "removed_notes": [], "continuing_count": 0},
+        }
+
+    def _make_section_note(
+        nid: str,
+        pos: int,
+        title: str,
+        cat: str,
+        cat_lbl: str,
+        keys: tuple[str, ...],
+        blurb: str,
+    ) -> dict[str, Any]:
+        rows_tbl: list[list[str]] = []
+        highlights: list[str] = []
+        mapped: list[str] = []
+        for rk in keys:
+            s = snap.get(rk)
+            if not s or s.get("latest_val") is None:
+                continue
+            mapped.append(rk)
+            uk = s["unit_kind"]
+            cur_s = _fmt_m(s["latest_val"], uk)
+            pri_s = _fmt_m(s.get("prior_val"), uk)
+            chg_s = _fmt_delta_m(s.get("delta_val"), uk)
+            yoy_s = f"{s['yoy_pct']:+.1f}%" if s.get("yoy_pct") is not None else "—"
+            rows_tbl.append([s["label"], cur_s, pri_s, chg_s, yoy_s])
+            highlights.append(f"{s['label']}: {cur_s} in {s['latest_period']} (vs {pri_s} prior, change {chg_s}).")
+        tables = (
+            [
+                {
+                    "headers": ["Line Item", latest_period or "Latest", prior_period or "Prior", "Net Δ", "YoY %"],
+                    "rows": rows_tbl,
+                    "row_count": len(rows_tbl),
+                    "unit_hint": "standardized statements",
+                }
+            ]
+            if rows_tbl
+            else []
+        )
+        return {
+            "note_id": nid,
+            "position": pos,
+            "raw_title": title,
+            "title": title,
+            "html_file": "",
+            "category": cat,
+            "category_label": cat_lbl,
+            "priority": 90,
+            "sec_url": "",
+            "unit_hint": "standardized statements",
+            "xbrl_concepts": [],
+            "paragraph_count": len(highlights) + 1,
+            "char_count": len(blurb) + sum(len(h) for h in highlights),
+            "excerpt": f"{blurb}\n\n" + "\n".join(highlights),
+            "highlights": highlights or [blurb],
+            "tables": tables,
+            "mapped_rows": mapped,
+        }
+
+    summary_text = str(prof.get("summary") or f"{entity} ({sym}) international financial statement overview.")
+    notes = [
+        _make_section_note(
+            "S1",
+            1,
+            "Revenue, Gross Margin & Profitability",
+            "REVENUE_SEGMENTS",
+            "Revenue & Segments",
+            ("total_revenue", "cost_of_revenue", "gross_profit", "gross_margin_pct", "operating_income", "operating_margin_pct", "net_income", "diluted_eps"),
+            summary_text[:600],
+        ),
+        _make_section_note(
+            "S2",
+            2,
+            "Operating Spending, R&D & Capital Investment",
+            "SPENDING_CAPEX_RD",
+            "Spending, CapEx & PP&E",
+            ("rd_expense", "sga_expense", "operating_expense", "da_expense", "capex", "net_ppe", "acquisitions", "goodwill"),
+            f"Capital allocation and operating expense breakdown derived from {entity}'s annual 3-statement filings.",
+        ),
+        _make_section_note(
+            "S3",
+            3,
+            "Balance Sheet Liquidity, Debt & Working Capital",
+            "DEBT_LIQUIDITY",
+            "Debt & Liquidity",
+            ("total_cash", "receivables", "inventory", "short_term_debt", "long_term_debt", "total_debt", "net_debt", "stockholders_equity"),
+            f"Liquidity, working capital, and capital structure snapshot for {entity}.",
+        ),
+        _make_section_note(
+            "S4",
+            4,
+            "Cash Flow Generation & Shareholder Capital Return",
+            "EQUITY_CAPITAL_RETURN",
+            "Buybacks, Dividends & Equity",
+            ("operating_cf", "sbc", "free_cf", "fcf_conversion_pct", "debt_issued", "debt_repaid", "buybacks", "dividends_paid"),
+            f"Operating cash conversion, free cash flow, and financing cash flows for {entity}.",
+        ),
+    ]
+    notes = [n for n in notes if n["tables"]]
+
+    row_note_map: dict[str, list[dict[str, Any]]] = {}
+    for n in notes:
+        for rk in n["mapped_rows"]:
+            row_note_map.setdefault(rk, []).append(
+                {
+                    "note_id": n["note_id"],
+                    "title": n["title"],
+                    "category": n["category"],
+                    "sec_url": "",
+                    "match_score": 80,
+                    "match_reason": "3-Statement Schedule",
+                }
+            )
+
+    acc_id = f"NONSEC-{sym}-{latest_period or 'LATEST'}"
+    return {
+        "symbol": sym,
+        "status": "OK",
+        "data_mode": "NON_SEC_STATEMENTS",
+        "cik": f"NONSEC_{sym}",
+        "entity_name": entity,
+        "schema_version": INTEL_SCHEMA_VERSION,
+        "active_filing": {
+            "form": "INTL-ANNUAL",
+            "filing_date": latest_period or "",
+            "report_date": latest_period or "",
+            "accession_number": acc_id,
+            "label": f"FY{latest_period[:4]} Statement Brief" if latest_period else "Annual Statement Brief",
+            "role": "NON_SEC_STATEMENTS",
+            "is_newer_update": False,
+            "sec_url": "",
+            "cache_key": f"NONSEC_{sym}:{acc_id}:v{INTEL_SCHEMA_VERSION}",
+            "total_notes_in_filing": len(notes),
+            "extracted_notes_count": len(notes),
+        },
+        "available_filings": [
+            {
+                "form": "INTL-ANNUAL",
+                "filing_date": latest_period or "",
+                "report_date": latest_period or "",
+                "accession_number": acc_id,
+                "label": f"FY{latest_period[:4]} Statement Brief" if latest_period else "Annual Statement Brief",
+                "role": "NON_SEC_STATEMENTS",
+                "is_newer_update": False,
+            }
+        ],
+        "notes": notes,
+        "row_note_map": row_note_map,
+        "filing_diff": {"available": False, "added_notes": [], "removed_notes": [], "continuing_count": 0},
+        "extracted_at": datetime.now(timezone.utc).isoformat(),
     }

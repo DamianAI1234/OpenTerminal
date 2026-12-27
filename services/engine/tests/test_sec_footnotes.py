@@ -8,6 +8,7 @@ from app.analytics.footnote_intelligence import (
     _build_deterministic_fallback_intelligence,
     _extract_json_object,
     _normalize_intelligence_payload,
+    build_nonsec_statement_bundle,
     build_statement_snapshot,
     get_cached_intelligence,
     save_cached_intelligence,
@@ -212,3 +213,74 @@ def test_json_extractor_fallback_and_duckdb_cache(tmp_path: Path) -> None:
         assert loaded["executive_brief"]["headline"] == "AI Growth Surge"
     finally:
         wh.close()
+
+
+def test_multirow_sec_table_headers_and_xbrl_chrome_stripping() -> None:
+    raw = """
+    <html><body><table class="report"><tr><td class="text">
+      <p>XML 29 R12.htm IDEA: XBRL DOCUMENT v3.25.4</p>
+      <p>In December 2025, we entered into a license agreement with Groq and recorded $14.4 billion of goodwill and a $2.5 billion intangible asset.</p>
+      <table>
+        <tr><td></td><td colspan="6">Year Ended</td></tr>
+        <tr><td></td><td colspan="2">Jan 25, 2026</td><td colspan="2">Jan 26, 2025</td><td colspan="2">Jan 28, 2024</td></tr>
+        <tr><td></td><td colspan="6">(In millions)</td></tr>
+        <tr><td>Cost of revenue</td><td>$</td><td>261</td><td>$</td><td>178</td><td>$</td><td>141</td></tr>
+        <tr><td>Research and development</td><td></td><td>4,676</td><td></td><td>3,423</td><td></td><td>2,532</td></tr>
+      </table>
+    </td></tr></table></body></html>
+    """
+    parsed = parse_sec_note_html(raw)
+    assert "IDEA: XBRL DOCUMENT" not in parsed["excerpt"]
+    assert len(parsed["tables"]) == 1
+    tbl = parsed["tables"][0]
+    assert tbl["unit_hint"] == "in millions"
+    assert tbl["headers"] == ["", "Jan 25, 2026", "Jan 26, 2025", "Jan 28, 2024"]
+    assert tbl["rows"][0] == ["Cost of revenue", "$261", "$178", "$141"]
+    assert tbl["rows"][1] == ["Research and development", "4,676", "3,423", "2,532"]
+
+    groq_note = {
+        "note_id": "N2",
+        "position": 2,
+        "raw_title": "Groq",
+        "title": "Groq",
+        "category": "OTHER",
+        "category_label": "Other Disclosures",
+        "sec_url": "",
+        **parsed,
+    }
+    rmap = build_row_note_map([groq_note])
+    assert "goodwill" in rmap and rmap["goodwill"][0]["note_id"] == "N2"
+    assert "intangible_assets" in rmap and rmap["intangible_assets"][0]["note_id"] == "N2"
+
+
+def test_nonsec_statement_bundle_fallback_for_international_tickers() -> None:
+    bundle = build_nonsec_statement_bundle(
+        "DOL.TO",
+        {
+            "entity_name": "Dollarama Inc.",
+            "profile": {"name": "Dollarama Inc.", "summary": "Canadian value retailer."},
+            "statements": {
+                "annual": {
+                    "income": {
+                        "periods": ["2026-01-31", "2025-01-31"],
+                        "rows": [
+                            {
+                                "key": "total_revenue",
+                                "label": "Total Revenue",
+                                "unit_kind": "USD_M",
+                                "values": {"2026-01-31": 6400.0, "2025-01-31": 5867.0},
+                                "yoy": {"2026-01-31": 9.1},
+                            }
+                        ],
+                    },
+                    "balance": {"periods": [], "rows": []},
+                    "cashflow": {"periods": [], "rows": []},
+                }
+            },
+        },
+    )
+    assert bundle["status"] == "OK"
+    assert bundle["data_mode"] == "NON_SEC_STATEMENTS"
+    assert len(bundle["notes"]) >= 1
+    assert "total_revenue" in bundle["row_note_map"]
+

@@ -31,6 +31,7 @@ from app.analytics.causal_attribution import (
 from app.analytics.fed_policy import build_fed_policy_dashboard
 from app.analytics.financial_ratios import build_historical_ratios_dataset, fetch_stock_splits_list
 from app.analytics.footnote_intelligence import (
+    build_nonsec_statement_bundle,
     build_statement_snapshot,
     explain_single_statement_row,
     get_cached_intelligence,
@@ -149,7 +150,7 @@ def get_ctx() -> EngineContext:
     return ctx
 
 
-ENGINE_VERSION = "2.19.0"
+ENGINE_VERSION = "2.19.1"
 
 
 def _prewarm_core_workloads() -> None:
@@ -1194,6 +1195,34 @@ class FootnoteExplainRowPayload(BaseModel):
     provider: str = "AUTO"
 
 
+def _resolve_footnotes_or_nonsec_bundle(
+    c: EngineContext,
+    sym: str,
+    filing_kind: str = "10-K",
+    accession: str | None = None,
+    force: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Fetch official SEC 10-K/10-Q/20-F/40-F footnotes, or seamlessly fall back to International 3-Statement Intelligence."""
+    extracted = c.footnotes.fetch_filing_footnotes(
+        sym,
+        filing_kind=filing_kind,
+        accession=accession,
+        force=force,
+    )
+    if extracted.get("status") == "OK":
+        extracted["data_mode"] = "SEC_EDGAR"
+        return extracted, None
+
+    try:
+        sec_3stmt = get_full_sec_financial_statements(sym, force=False)
+    except Exception:
+        sec_3stmt = None
+    fallback_bundle = build_nonsec_statement_bundle(sym, sec_3stmt)
+    if fallback_bundle.get("status") == "OK":
+        return fallback_bundle, sec_3stmt
+    return extracted, sec_3stmt
+
+
 @app.get("/api/financials/sec/{symbol}/footnotes")
 def get_sec_filing_footnotes(
     symbol: str,
@@ -1202,16 +1231,13 @@ def get_sec_filing_footnotes(
     force: bool = Query(False),
 ) -> dict[str, Any]:
     """
-    Deterministic SEC EDGAR 10-K / 10-Q Footnote Extraction, XBRL Line-Item Pairing & Prior-10-K Diff.
-    Instantly attaches cached Footnote Intelligence from DuckDB when available (zero AI latency/cost).
+    Deterministic SEC EDGAR 10-K / 10-Q Footnote Extraction, XBRL Line-Item Pairing & Prior-10-K Diff
+    (with seamless Statement Intelligence fallback for non-SEC international equities).
     """
     c = get_ctx()
     sym = symbol.strip().upper()
-    extracted = c.footnotes.fetch_filing_footnotes(
-        sym,
-        filing_kind=filing_kind,
-        accession=accession,
-        force=force,
+    extracted, _ = _resolve_footnotes_or_nonsec_bundle(
+        c, sym, filing_kind=filing_kind, accession=accession, force=force
     )
     cik = str(extracted.get("cik") or "")
     af = extracted.get("active_filing") or {}
@@ -1226,25 +1252,25 @@ def get_sec_filing_footnotes(
 @app.post("/api/financials/sec/{symbol}/footnotes/synthesize")
 def synthesize_sec_filing_footnotes(symbol: str, payload: FootnoteSynthesizePayload) -> dict[str, Any]:
     """
-    Single-pass structured JSON Footnote Intelligence synthesis (Executive Brief, Money-Flow Pillars,
+    Parallel structured JSON Footnote Intelligence synthesis (Executive Brief, Money-Flow Pillars,
     Accounting Quality Flags, Prior-Year Diff, Note Summaries & Line-Item Dollar Bridges).
     """
     c = get_ctx()
     sym = symbol.strip().upper()
-    extracted = c.footnotes.fetch_filing_footnotes(
-        sym,
-        filing_kind=payload.filing_kind,
-        accession=payload.accession,
-        force=False,
+    extracted, preloaded_3stmt = _resolve_footnotes_or_nonsec_bundle(
+        c, sym, filing_kind=payload.filing_kind, accession=payload.accession, force=False
     )
     if extracted.get("status") != "OK":
         return {**extracted, "intelligence": None}
 
     prefer_q = str((extracted.get("active_filing") or {}).get("form") or "").upper().startswith("10-Q")
-    try:
-        sec_3stmt = get_full_sec_financial_statements(sym, force=False)
-    except Exception:
-        sec_3stmt = None
+    if preloaded_3stmt is not None:
+        sec_3stmt = preloaded_3stmt
+    else:
+        try:
+            sec_3stmt = get_full_sec_financial_statements(sym, force=False)
+        except Exception:
+            sec_3stmt = None
     stmt_snapshot = build_statement_snapshot(sec_3stmt, prefer_quarterly=prefer_q)
 
     intel = synthesize_filing_intelligence(
@@ -1275,17 +1301,17 @@ def explain_sec_statement_row_endpoint(symbol: str, payload: FootnoteExplainRowP
     """On-demand focused explanation + +/- Dollar Bridge for ANY clicked financial statement row."""
     c = get_ctx()
     sym = symbol.strip().upper()
-    extracted = c.footnotes.fetch_filing_footnotes(
-        sym,
-        filing_kind=payload.filing_kind,
-        accession=payload.accession,
-        force=False,
+    extracted, preloaded_3stmt = _resolve_footnotes_or_nonsec_bundle(
+        c, sym, filing_kind=payload.filing_kind, accession=payload.accession, force=False
     )
     prefer_q = str((extracted.get("active_filing") or {}).get("form") or "").upper().startswith("10-Q")
-    try:
-        sec_3stmt = get_full_sec_financial_statements(sym, force=False)
-    except Exception:
-        sec_3stmt = None
+    if preloaded_3stmt is not None:
+        sec_3stmt = preloaded_3stmt
+    else:
+        try:
+            sec_3stmt = get_full_sec_financial_statements(sym, force=False)
+        except Exception:
+            sec_3stmt = None
     stmt_snapshot = build_statement_snapshot(sec_3stmt, prefer_quarterly=prefer_q)
     return explain_single_statement_row(
         c.warehouse,

@@ -22,8 +22,16 @@ from app.providers.sec_statements_parser import (
     XbrlLineSpec,
 )
 
-EXTRACTION_SCHEMA_VERSION = 1
+EXTRACTION_SCHEMA_VERSION = 2
 MAX_NOTES_TO_FETCH = 24
+
+_XBRL_VIEWER_HEADER_RE = re.compile(r"^xml\s+\d+\s+r\d+\.htm.*$", re.IGNORECASE)
+_UNIT_BANNER_RE = re.compile(
+    r"^\s*\(?\s*(?:in\s+(?:millions|thousands|billions)|\$?\s*in\s+(?:millions|thousands|billions)|"
+    r"except\s+per\s+share|unaudited|year\s+ended|years\s+ended|three\s+months\s+ended|"
+    r"fiscal\s+year\s+ended|as\s+of)\b",
+    re.IGNORECASE,
+)
 
 _DEFREF_GAAP_RE = re.compile(r"defref_us-gaap_([A-Za-z0-9_]+)")
 _USGAAP_PREFIX_RE = re.compile(r"\bus-gaap:([A-Za-z0-9_]+)\b")
@@ -412,7 +420,7 @@ def _compact_sec_table_row(raw_cells: list[str]) -> list[str]:
     return cells
 
 
-def _align_spanned_numeric_columns(rows: list[list[str]]) -> list[list[str]]:
+def _align_spanned_numeric_columns(rows: list[list[str]], header_row_idx: int = 0) -> list[list[str]]:
     """
     After merging '$' leftwards, subsequent rows without a '$' sign still have ['', '29,984']
     under ['2026', '']. Shift those orphan right-half numbers left into the matching header column
@@ -423,22 +431,21 @@ def _align_spanned_numeric_columns(rows: list[list[str]]) -> list[list[str]]:
     max_cols = max(len(r) for r in rows)
     grid = [r + [""] * (max_cols - len(r)) for r in rows]
 
-    # Identify spanned header pairs: col c has a non-empty header, col c+1 has an empty header
-    header = grid[0]
+    h_idx = min(max(0, header_row_idx), len(grid) - 1)
+    header = grid[h_idx]
     for c in range(1, max_cols - 1):
         if header[c].strip() and not header[c + 1].strip():
-            # Only shift if col c+1 contains values whose left neighbor col c is empty
-            for r_idx in range(1, len(grid)):
+            for r_idx in range(h_idx + 1, len(grid)):
                 if not grid[r_idx][c].strip() and grid[r_idx][c + 1].strip():
                     grid[r_idx][c] = grid[r_idx][c + 1]
                     grid[r_idx][c + 1] = ""
     return grid
 
 
-def _prune_empty_columns(rows: list[list[str]]) -> list[list[str]]:
+def _prune_empty_columns(rows: list[list[str]], header_row_idx: int = 0) -> list[list[str]]:
     if not rows:
         return []
-    aligned = _align_spanned_numeric_columns(rows)
+    aligned = _align_spanned_numeric_columns(rows, header_row_idx=header_row_idx)
     max_cols = max(len(r) for r in aligned)
     padded = [r + [""] * (max_cols - len(r)) for r in aligned]
     keep_cols = [c for c in range(max_cols) if any(row[c].strip() for row in padded)]
@@ -597,6 +604,17 @@ def _is_numeric_cell(cell: str) -> bool:
         return False
 
 
+def _is_date_or_year_cell(cell: str) -> bool:
+    s = cell.strip()
+    if not s:
+        return False
+    if re.fullmatch(r"(?:FY)?20\d{2}", s, re.IGNORECASE):
+        return True
+    if re.search(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2},?\s+20\d{2}\b", s, re.IGNORECASE):
+        return True
+    return False
+
+
 def _clean_extracted_tables(raw_tables: list[dict[str, Any]], fallback_unit: str) -> list[dict[str, Any]]:
     """Filter raw HTML tables down to clean numeric financial schedules (max 6 per Note)."""
     cleaned_tables: list[dict[str, Any]] = []
@@ -605,39 +623,68 @@ def _clean_extracted_tables(raw_tables: list[dict[str, Any]], fallback_unit: str
         if len(row_tuples) < 2:
             continue
         raw_matrix = [r[0] for r in row_tuples]
-        pruned = _prune_empty_columns(raw_matrix)
+
+        # Find how many leading non-numeric header/banner rows exist (up to 4)
+        first_data_idx = 1
+        for idx in range(min(4, len(raw_matrix))):
+            non_empty = [c for c in raw_matrix[idx] if c.strip()]
+            if not non_empty:
+                continue
+            num_in_row = sum(
+                1
+                for c in non_empty[1:]
+                if _is_numeric_cell(c) and not _is_date_or_year_cell(c)
+            )
+            if num_in_row == 0:
+                first_data_idx = idx + 1
+            else:
+                break
+
+        if first_data_idx >= len(raw_matrix):
+            continue
+
+        # Identify best date/column header row among leading header rows (skipping pure "(In millions)" / "Year Ended" banners)
+        header_rows_raw = raw_matrix[:first_data_idx]
+        extracted_unit = ""
+        meaningful_header_rows: list[list[str]] = []
+        for hr in header_rows_raw:
+            hr_joined = " ".join(c for c in hr if c.strip())
+            if not hr_joined:
+                continue
+            u = _detect_unit_hint(hr_joined)
+            if u and not extracted_unit:
+                extracted_unit = u
+            non_empty_cells = [c.strip() for c in hr if c.strip()]
+            # Drop single-cell banner rows like ["Year Ended"] or ["(In millions)"] from column headers
+            if len(non_empty_cells) == 1 and _UNIT_BANNER_RE.match(non_empty_cells[0]):
+                continue
+            meaningful_header_rows.append(hr)
+
+        if not meaningful_header_rows:
+            meaningful_header_rows = [header_rows_raw[-1]]
+
+        # Combine meaningful multi-row headers into 1 clean row, then align spanned data columns under it
+        max_c = max(len(r) for r in raw_matrix)
+        merged_hdr: list[str] = []
+        for c_i in range(max_c):
+            bits = []
+            for hr in meaningful_header_rows:
+                val = hr[c_i].strip() if c_i < len(hr) else ""
+                if val and val not in bits:
+                    bits.append(val)
+            merged_hdr.append(" ".join(bits))
+
+        combined_matrix = [merged_hdr] + raw_matrix[first_data_idx:]
+        pruned = _prune_empty_columns(combined_matrix, header_row_idx=0)
         if not pruned or len(pruned) < 2 or len(pruned[0]) < 2:
             continue
 
-        # Must contain meaningful numeric cells (reject pure prose layout tables)
         num_cells = sum(1 for row in pruned[1:] for cell in row[1:] if _is_numeric_cell(cell))
         if num_cells < 2:
             continue
 
-        # Detect header row(s) vs data rows
-        header_idx = 0
-        for idx in range(min(3, len(pruned))):
-            non_empty = [c for c in pruned[idx] if c.strip()]
-            num_in_row = sum(1 for c in non_empty[1:] if _is_numeric_cell(c) and not re.fullmatch(r"20\d{2}", c.strip()))
-            if num_in_row == 0:
-                header_idx = idx
-            else:
-                break
-
-        headers = pruned[header_idx]
-        # Merge multi-row table header if row 0 is caption/date and row 1 is sub-header
-        if header_idx == 1:
-            merged_h: list[str] = []
-            for c_i in range(len(headers)):
-                top_h = pruned[0][c_i].strip() if c_i < len(pruned[0]) else ""
-                bot_h = headers[c_i].strip()
-                if top_h and bot_h and top_h != bot_h:
-                    merged_h.append(f"{top_h} {bot_h}")
-                else:
-                    merged_h.append(bot_h or top_h)
-            headers = merged_h
-
-        data_rows = [r for r in pruned[header_idx + 1 :] if any(c.strip() for c in r)]
+        headers = pruned[0]
+        data_rows = [r for r in pruned[1:] if any(c.strip() for c in r)]
         if not data_rows:
             continue
 
@@ -645,7 +692,7 @@ def _clean_extracted_tables(raw_tables: list[dict[str, Any]], fallback_unit: str
         headers = [h[:64] for h in headers[:9]]
         trimmed_rows = [[c[:96] for c in r[: len(headers)]] for r in data_rows[:24]]
         table_text = " ".join(headers) + " " + " ".join(trimmed_rows[0])
-        unit_hint = _detect_unit_hint(table_text) or fallback_unit
+        unit_hint = extracted_unit or _detect_unit_hint(table_text) or fallback_unit
 
         cleaned_tables.append(
             {
@@ -677,6 +724,10 @@ def parse_sec_note_html(raw_html: str) -> dict[str, Any]:
     paragraphs: list[str] = []
     for p in parser.paragraphs:
         low = p.lower()
+        if _XBRL_VIEWER_HEADER_RE.match(p):
+            continue
+        if "idea: xbrl document" in low:
+            continue
         if low.startswith(("12 months ended", "3 months ended", "6 months ended", "9 months ended", "v3.")):
             continue
         if p in seen_p:
@@ -772,6 +823,14 @@ def build_row_note_map(notes: list[dict[str, Any]]) -> dict[str, list[dict[str, 
                 if tbl_hits:
                     score += 16
                     reasons.append(f"Table:{tbl_hits[0]}")
+
+            # Also check prose highlights for named deal/event notes (e.g., "Groq" discussing goodwill/intangibles/acquisition)
+            if score == 0 and keywords and not is_policy_only and note.get("category") == "OTHER":
+                prose_low = " ".join((note.get("highlights") or [])[:4]).lower()
+                prose_hits = [kw for kw in keywords if len(kw) >= 6 and kw in prose_low]
+                if prose_hits:
+                    score += 18
+                    reasons.append(f"Disclosure:{prose_hits[0]}")
 
             if score >= 14:
                 scored.append((score, note, reasons))
@@ -939,7 +998,7 @@ class SecFootnotesProvider:
                 "primary_document": pdoc,
                 "label": _format_filing_label(form, rdate, fdate),
             }
-            if form in ("10-K", "20-F") and len(filings_10k) < 3:
+            if form in ("10-K", "20-F", "40-F") and len(filings_10k) < 3:
                 filings_10k.append(rec)
             elif form == "10-Q" and len(filings_10q) < 4:
                 filings_10q.append(rec)

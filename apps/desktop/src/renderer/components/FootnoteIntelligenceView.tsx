@@ -263,6 +263,39 @@ export const FootnoteIntelligenceView: React.FC<FootnoteIntelligenceViewProps> =
         </div>
       </div>
 
+      {/* Non-SEC International Mode Banner OR Live AI Synthesis Progress Banner */}
+      {bundle.data_mode === 'NON_SEC_STATEMENTS' && (
+        <div
+          className="mono"
+          style={{
+            padding: '9px 13px',
+            borderRadius: 10,
+            background: 'rgba(251, 191, 36, 0.08)',
+            border: '1px solid rgba(251, 191, 36, 0.25)',
+            color: '#fde68a',
+            fontSize: 11.5
+          }}
+        >
+          ● International / Non-SEC Issuer ({symbol}) — Synthesized directly from audited 3-Statement Financials (this ticker does not file US SEC 10-K/10-Q footnotes).
+        </div>
+      )}
+
+      {synthesizing && (
+        <div
+          className="mono"
+          style={{
+            padding: '10px 14px',
+            borderRadius: 10,
+            background: 'rgba(56, 189, 248, 0.09)',
+            border: '1px solid rgba(56, 189, 248, 0.28)',
+            color: '#7dd3fc',
+            fontSize: 11.5
+          }}
+        >
+          ✦ Synthesizing plain-English Footnote Intelligence, Dollar Bridges &amp; Red Flags for {symbol} (first-time filing analysis — cached permanently once complete)...
+        </div>
+      )}
+
       {/* Hero Card: Executive Brief */}
       <div
         className="section-card"
@@ -900,7 +933,7 @@ export const FootnoteIntelligenceView: React.FC<FootnoteIntelligenceViewProps> =
                       gap: 12
                     }}
                   >
-                    {/* Why It Matters + Money Moves */}
+                    {/* Why It Matters (AI Strategic Inference) */}
                     {summary?.why_it_matters && (
                       <div
                         style={{
@@ -921,8 +954,9 @@ export const FootnoteIntelligenceView: React.FC<FootnoteIntelligenceViewProps> =
                       </div>
                     )}
 
+                    {/* Money Moves Pills */}
                     {summary?.money_moves && summary.money_moves.length > 0 && (
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: summary?.why_it_matters ? 0 : 12 }}>
                         {summary.money_moves.map((mm, mIdx) => {
                           const dir = String(mm.direction || 'NEUTRAL').toUpperCase()
                           const col = dir === 'ADD' ? '#34d399' : dir === 'SUBTRACT' ? '#fb7185' : '#e2e8f0'
@@ -953,7 +987,15 @@ export const FootnoteIntelligenceView: React.FC<FootnoteIntelligenceViewProps> =
 
                     {/* Paired Statement Rows (Clickable -> Opens Row Pop-Up!) */}
                     {note.mapped_rows && note.mapped_rows.length > 0 && (
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          flexWrap: 'wrap',
+                          marginTop: !summary?.why_it_matters && !summary?.money_moves?.length ? 12 : 0
+                        }}
+                      >
                         <span className="mono muted" style={{ fontSize: 10 }}>
                           LINKED STATEMENT LINES:
                         </span>
@@ -978,6 +1020,69 @@ export const FootnoteIntelligenceView: React.FC<FootnoteIntelligenceViewProps> =
                       </div>
                     )}
 
+                    {/* Key Extracted Footnote Disclosures (Ensures prose-only notes like N1/N2/N5 are NEVER blank!) */}
+                    {note.highlights && note.highlights.length > 0 && (
+                      <div
+                        style={{
+                          marginTop:
+                            !summary?.why_it_matters && !summary?.money_moves?.length && !note.mapped_rows?.length
+                              ? 12
+                              : 0,
+                          padding: '11px 13px',
+                          borderRadius: 9,
+                          background: 'rgba(255, 255, 255, 0.025)',
+                          border: '1px solid rgba(255, 255, 255, 0.06)'
+                        }}
+                      >
+                        <div
+                          className="mono muted"
+                          style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: '0.07em', marginBottom: 7 }}
+                        >
+                          KEY DISCLOSURES FROM {note.note_id}
+                        </div>
+                        <ul style={{ margin: 0, paddingLeft: 16, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          {note.highlights.slice(0, note.tables?.length ? 4 : 8).map((hl, hIdx) => (
+                            <li key={hIdx} style={{ fontSize: 12.4, color: '#cbd5e1', lineHeight: 1.55 }}>
+                              {hl}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {/* Full Clean Footnote Text for prose-heavy notes with no tables (e.g. Policies, Groq, Goodwill) */}
+                    {(!note.tables || note.tables.length === 0) && note.excerpt && (
+                      <div
+                        style={{
+                          padding: '11px 13px',
+                          borderRadius: 9,
+                          background: '#090b10',
+                          border: '1px solid rgba(255, 255, 255, 0.06)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 8
+                        }}
+                      >
+                        <div className="mono muted" style={{ fontSize: 9.5, fontWeight: 700, letterSpacing: '0.07em' }}>
+                          OFFICIAL NOTE TEXT EXCERPT
+                        </div>
+                        {note.excerpt
+                          .split(/\n{2,}/)
+                          .filter(
+                            (p) =>
+                              p.trim().length > 0 &&
+                              !/^\s*xml\s+\d+\s+r\d+\.htm/i.test(p) &&
+                              !/idea:\s*xbrl\s+document/i.test(p)
+                          )
+                          .slice(0, 6)
+                          .map((para, pIdx) => (
+                            <p key={pIdx} style={{ margin: 0, fontSize: 12.3, color: '#94a3b8', lineHeight: 1.58 }}>
+                              {para}
+                            </p>
+                          ))}
+                      </div>
+                    )}
+
                     {/* Official Extracted SEC Data Tables */}
                     {note.tables && note.tables.length > 0 && (
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -993,7 +1098,7 @@ export const FootnoteIntelligenceView: React.FC<FootnoteIntelligenceViewProps> =
                                 <tr>
                                   {tbl.headers.map((h, hIdx) => (
                                     <th key={hIdx} className={hIdx > 0 ? 'num' : ''}>
-                                      {h || '—'}
+                                      {h || (hIdx === 0 ? 'Line Item' : '—')}
                                     </th>
                                   ))}
                                 </tr>
@@ -1023,8 +1128,8 @@ export const FootnoteIntelligenceView: React.FC<FootnoteIntelligenceViewProps> =
                     )}
 
                     {/* Raw SEC Note Link */}
-                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                      {note.sec_url && (
+                    {note.sec_url && (
+                      <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                         <button
                           className="terminal-btn"
                           style={{ fontSize: 10.5, padding: '3px 10px' }}
@@ -1032,8 +1137,8 @@ export const FootnoteIntelligenceView: React.FC<FootnoteIntelligenceViewProps> =
                         >
                           View Official {note.note_id} on SEC.gov ↗
                         </button>
-                      )}
-                    </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>

@@ -699,7 +699,7 @@ export const LineItemFootnoteModal: React.FC<LineItemFootnoteModalProps> = ({
                             <tr>
                               {tbl.headers.map((h, hIdx) => (
                                 <th key={hIdx} className={hIdx > 0 ? 'num' : ''}>
-                                  {h || '—'}
+                                  {h || (hIdx === 0 ? 'Line Item' : '—')}
                                 </th>
                               ))}
                             </tr>

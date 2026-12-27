@@ -778,6 +778,7 @@ export interface FootnoteIntelligencePayload {
 export interface SecFootnotesBundle {
   symbol: string
   status: 'OK' | 'UNAVAILABLE' | 'ERROR'
+  data_mode?: 'SEC_EDGAR' | 'NON_SEC_STATEMENTS'
   reason?: string
   cik: string | null
   entity_name: string
