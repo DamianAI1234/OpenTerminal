@@ -774,3 +774,87 @@ export async function publishCloudReleasePolicy(patch: {
   }
   return rows[0]
 }
+
+// --- Shared Public SEC 10-K / 10-Q Footnote Intelligence Cache (Supabase sec_footnote_cache) ---
+
+interface SharedFootnoteCacheRow {
+  cache_key: string
+  symbol: string
+  cik: string
+  accession_number: string
+  form_type: string
+  filing_date: string
+  report_date: string
+  schema_version: number
+  provider: string
+  model: string
+  payload: Record<string, unknown>
+}
+
+export async function fetchSharedFootnoteCache(cacheKey: string): Promise<Record<string, unknown> | null> {
+  if (!isSupabaseConfigured() || !cacheKey) return null
+  try {
+    const session = await ensureValidSession()
+    const rows = await sbFetchJson<SharedFootnoteCacheRow[]>(
+      `/rest/v1/sec_footnote_cache?cache_key=eq.${encodeURIComponent(cacheKey)}&select=payload,provider,model&limit=1`,
+      { method: 'GET', cache: 'no-store' },
+      session?.access_token
+    )
+    if (Array.isArray(rows) && rows[0]?.payload && typeof rows[0].payload === 'object') {
+      return {
+        ...rows[0].payload,
+        provider: String(rows[0].payload.provider || rows[0].provider || 'AI'),
+        model: String(rows[0].payload.model || rows[0].model || ''),
+        cache_hit: 'SUPABASE_SHARED'
+      }
+    }
+  } catch {
+    // Graceful fallback: offline or table unavailable -> local DuckDB / AI synthesis handles it seamlessly
+  }
+  return null
+}
+
+export async function saveSharedFootnoteCache(entry: {
+  cache_key: string
+  symbol: string
+  cik: string
+  accession_number: string
+  form_type: string
+  filing_date: string
+  report_date?: string
+  schema_version?: number
+  provider: string
+  model: string
+  payload: Record<string, unknown>
+}): Promise<boolean> {
+  if (!isSupabaseConfigured() || !entry.cache_key || !entry.accession_number) return false
+  try {
+    const session = await ensureValidSession()
+    if (!session?.access_token) return false
+    await sbFetchJson<unknown>(
+      '/rest/v1/sec_footnote_cache?on_conflict=cache_key',
+      {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({
+          cache_key: entry.cache_key,
+          symbol: entry.symbol.toUpperCase(),
+          cik: entry.cik,
+          accession_number: entry.accession_number,
+          form_type: entry.form_type,
+          filing_date: entry.filing_date || '',
+          report_date: entry.report_date || '',
+          schema_version: entry.schema_version ?? 1,
+          provider: entry.provider || 'AI',
+          model: entry.model || '',
+          payload: entry.payload,
+          updated_at: new Date().toISOString()
+        })
+      },
+      session.access_token
+    )
+    return true
+  } catch {
+    return false
+  }
+}

@@ -638,6 +638,165 @@ export interface StatementMatrix {
   }>
 }
 
+export interface SecFootnoteTable {
+  headers: string[]
+  rows: string[][]
+  row_count: number
+  unit_hint: string
+}
+
+export interface SecExtractedNote {
+  note_id: string
+  position: number
+  raw_title: string
+  title: string
+  html_file: string
+  category: string
+  category_label: string
+  priority: number
+  sec_url: string
+  unit_hint: string
+  xbrl_concepts: string[]
+  paragraph_count: number
+  char_count: number
+  excerpt: string
+  highlights: string[]
+  tables: SecFootnoteTable[]
+  mapped_rows?: string[]
+  prior_match?: { note_id: string | null; title: string | null; is_new: boolean }
+}
+
+export interface SecFilingRef {
+  form: string
+  filing_date: string
+  report_date: string
+  accession_number: string
+  primary_document?: string
+  label: string
+  role?: string
+  is_newer_update?: boolean
+  sec_url?: string
+  cache_key?: string
+  total_notes_in_filing?: number
+  extracted_notes_count?: number
+}
+
+export interface RowNoteLink {
+  note_id: string
+  title: string
+  category: string
+  sec_url: string
+  match_score: number
+  match_reason: string
+}
+
+export interface DollarBridgeItem {
+  label: string
+  amount: string
+  direction: 'ADD' | 'SUBTRACT' | 'NEUTRAL' | string
+  detail: string
+  note_ref?: string
+}
+
+export interface ThreeStatementRipple {
+  statement: 'INCOME' | 'BALANCE' | 'CASHFLOW' | string
+  row_key: string
+  impact: string
+  explanation: string
+}
+
+export interface LineItemExplanation {
+  what_and_why: string
+  inference: string
+  dollar_bridge: DollarBridgeItem[]
+  three_statement_ripple: ThreeStatementRipple[]
+  note_refs: string[]
+  is_ai_synthesized?: boolean
+}
+
+export interface FootnoteIntelligencePayload {
+  schema_version: number
+  is_ai_generated: boolean
+  provider: string
+  model: string
+  generated_at: string
+  cache_hit?: 'LOCAL_DUCKDB' | 'SUPABASE_SHARED' | 'FRESH_AI' | 'FALLBACK_LOCAL' | 'NONE' | string
+  executive_brief: {
+    headline: string
+    story_summary: string
+    capital_allocation_stance: string
+    key_takeaways: Array<{
+      theme: string
+      title: string
+      summary: string
+      dollar_impact?: string
+      note_refs?: string[]
+    }>
+  }
+  money_flow_pillars: {
+    where_revenue_comes_from: {
+      summary: string
+      drivers: Array<{ label: string; amount: string; direction: string; why: string; note_ref?: string }>
+    }
+    where_money_is_spent: {
+      summary: string
+      drivers: Array<{ label: string; amount: string; direction: string; why: string; note_ref?: string }>
+    }
+    debt_and_commitments: {
+      summary: string
+      drivers: Array<{ label: string; amount: string; direction: string; why: string; note_ref?: string }>
+    }
+  }
+  accounting_quality_flags: Array<{
+    severity: 'HIGH' | 'MEDIUM' | 'WATCH' | 'POSITIVE' | string
+    category: string
+    title: string
+    dollar_impact?: string
+    explanation: string
+    affected_rows?: string[]
+    note_ref?: string
+  }>
+  what_changed: Array<{
+    change_type: 'NEW_NOTE' | 'MAJOR_SHIFT' | 'POLICY_CHANGE' | 'REMOVED_NOTE' | string
+    title: string
+    summary: string
+    dollar_impact?: string
+    note_ref?: string
+  }>
+  note_summaries: Record<
+    string,
+    {
+      tldr: string
+      why_it_matters: string
+      money_moves?: Array<{ item: string; amount: string; direction: string; statement_row?: string }>
+      red_flags?: string[]
+    }
+  >
+  line_item_explanations: Record<string, LineItemExplanation>
+}
+
+export interface SecFootnotesBundle {
+  symbol: string
+  status: 'OK' | 'UNAVAILABLE' | 'ERROR'
+  reason?: string
+  cik: string | null
+  entity_name: string
+  schema_version?: number
+  active_filing: SecFilingRef | null
+  available_filings: SecFilingRef[]
+  notes: SecExtractedNote[]
+  row_note_map: Record<string, RowNoteLink[]>
+  filing_diff: {
+    available: boolean
+    prior_filing?: SecFilingRef | null
+    added_notes: Array<{ note_id: string; title: string; category: string; sec_url?: string }>
+    removed_notes: Array<{ note_id: string; title: string; category: string }>
+    continuing_count: number
+  }
+  extracted_at?: string
+  intelligence: FootnoteIntelligencePayload | null
+}
+
 export interface KeysVaultResponse {
   vault_path: string
   managed_by_gateway?: boolean
@@ -1414,6 +1573,72 @@ export const terminalApi = {
         quarterly: { income: StatementMatrix; balance: StatementMatrix; cashflow: StatementMatrix }
       }
     }>(`/api/financials/sec/${encodeURIComponent(symbol)}?force=${force}`, undefined, 300_000, 26_000),
+
+  getSecFootnotes: (symbol: string, filingKind = '10-K', accession?: string, force = false) => {
+    const qs = new URLSearchParams({ filing_kind: filingKind, force: String(force) })
+    if (accession) qs.set('accession', accession)
+    return requestJson<SecFootnotesBundle>(
+      `/api/financials/sec/${encodeURIComponent(symbol)}/footnotes?${qs.toString()}`,
+      undefined,
+      force ? 0 : 120_000,
+      40_000
+    )
+  },
+
+  synthesizeSecFootnotes: (
+    symbol: string,
+    payload: { filing_kind?: string; accession?: string; force?: boolean; provider?: string } = {}
+  ) =>
+    requestJson<SecFootnotesBundle>(
+      `/api/financials/sec/${encodeURIComponent(symbol)}/footnotes/synthesize`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      },
+      0,
+      90_000
+    ),
+
+  hydrateSecFootnotesCache: (
+    symbol: string,
+    payload: { cik: string; accession_number: string; intelligence: FootnoteIntelligencePayload }
+  ) =>
+    requestJson<{ status: string; symbol: string }>(
+      `/api/financials/sec/${encodeURIComponent(symbol)}/footnotes/hydrate-cache`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      },
+      0,
+      8_000
+    ),
+
+  explainSecStatementRow: (
+    symbol: string,
+    payload: {
+      row_key: string
+      row_label?: string
+      filing_kind?: string
+      accession?: string
+      force?: boolean
+      provider?: string
+    }
+  ) =>
+    requestJson<{
+      row_key: string
+      explanation: LineItemExplanation
+      provider: string
+      model: string
+      cache_hit: string
+    }>(
+      `/api/financials/sec/${encodeURIComponent(symbol)}/footnotes/explain-row`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      },
+      0,
+      45_000
+    ),
 
   getHistoricalRatios: (symbol: string, force = false) =>
     requestJson<{

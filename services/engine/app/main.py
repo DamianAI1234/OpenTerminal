@@ -30,6 +30,13 @@ from app.analytics.causal_attribution import (
 )
 from app.analytics.fed_policy import build_fed_policy_dashboard
 from app.analytics.financial_ratios import build_historical_ratios_dataset, fetch_stock_splits_list
+from app.analytics.footnote_intelligence import (
+    build_statement_snapshot,
+    explain_single_statement_row,
+    get_cached_intelligence,
+    save_cached_intelligence,
+    synthesize_filing_intelligence,
+)
 from app.analytics.macro_cycles import build_business_credit_cycles_dashboard
 from app.analytics.options_strategy import (
     OptionsStrategyRequest,
@@ -79,6 +86,7 @@ from app.providers.markets_hub_provider import MarketsHubProvider
 from app.providers.movers_provider import WholeMarketMoversProvider
 from app.providers.news_provider import MultiSourceNewsProvider
 from app.providers.sec_edgar_provider import SecEdgarProvider
+from app.providers.sec_footnotes_provider import SecFootnotesProvider
 
 
 class EngineContext:
@@ -95,6 +103,7 @@ class EngineContext:
         self.cboe = CboeOptionsProvider(self.warehouse, self.market)
         self.equity = EquityResearchProvider()
         self.edgar = SecEdgarProvider(self.warehouse, self.market)
+        self.footnotes = SecFootnotesProvider(self.edgar)
         self.corp_bonds = CorporateBondsProvider(self.fred, self.edgar)
         self.news = MultiSourceNewsProvider(self.warehouse)
         self.earnings = Sp500EarningsCalendarProvider(self.warehouse)
@@ -140,7 +149,7 @@ def get_ctx() -> EngineContext:
     return ctx
 
 
-ENGINE_VERSION = "2.18.0"
+ENGINE_VERSION = "2.19.0"
 
 
 def _prewarm_core_workloads() -> None:
@@ -1160,6 +1169,132 @@ def get_full_sec_financial_statements(symbol: str, force: bool = Query(False)) -
         ttl_sec=21600,
         producer=_build_sec_bundle,
         force=force,
+    )
+
+
+class FootnoteSynthesizePayload(BaseModel):
+    filing_kind: str = "10-K"
+    accession: str | None = None
+    force: bool = False
+    provider: str = "AUTO"
+
+
+class FootnoteHydratePayload(BaseModel):
+    cik: str
+    accession_number: str
+    intelligence: dict[str, Any]
+
+
+class FootnoteExplainRowPayload(BaseModel):
+    row_key: str
+    row_label: str = ""
+    filing_kind: str = "10-K"
+    accession: str | None = None
+    force: bool = False
+    provider: str = "AUTO"
+
+
+@app.get("/api/financials/sec/{symbol}/footnotes")
+def get_sec_filing_footnotes(
+    symbol: str,
+    filing_kind: str = Query("10-K"),
+    accession: str | None = Query(None),
+    force: bool = Query(False),
+) -> dict[str, Any]:
+    """
+    Deterministic SEC EDGAR 10-K / 10-Q Footnote Extraction, XBRL Line-Item Pairing & Prior-10-K Diff.
+    Instantly attaches cached Footnote Intelligence from DuckDB when available (zero AI latency/cost).
+    """
+    c = get_ctx()
+    sym = symbol.strip().upper()
+    extracted = c.footnotes.fetch_filing_footnotes(
+        sym,
+        filing_kind=filing_kind,
+        accession=accession,
+        force=force,
+    )
+    cik = str(extracted.get("cik") or "")
+    af = extracted.get("active_filing") or {}
+    acc = str(af.get("accession_number") or "")
+    cached_intel = get_cached_intelligence(c.warehouse, cik, acc) if (cik and acc and not force) else None
+    return {
+        **extracted,
+        "intelligence": ({**cached_intel, "cache_hit": "LOCAL_DUCKDB"} if cached_intel else None),
+    }
+
+
+@app.post("/api/financials/sec/{symbol}/footnotes/synthesize")
+def synthesize_sec_filing_footnotes(symbol: str, payload: FootnoteSynthesizePayload) -> dict[str, Any]:
+    """
+    Single-pass structured JSON Footnote Intelligence synthesis (Executive Brief, Money-Flow Pillars,
+    Accounting Quality Flags, Prior-Year Diff, Note Summaries & Line-Item Dollar Bridges).
+    """
+    c = get_ctx()
+    sym = symbol.strip().upper()
+    extracted = c.footnotes.fetch_filing_footnotes(
+        sym,
+        filing_kind=payload.filing_kind,
+        accession=payload.accession,
+        force=False,
+    )
+    if extracted.get("status") != "OK":
+        return {**extracted, "intelligence": None}
+
+    prefer_q = str((extracted.get("active_filing") or {}).get("form") or "").upper().startswith("10-Q")
+    try:
+        sec_3stmt = get_full_sec_financial_statements(sym, force=False)
+    except Exception:
+        sec_3stmt = None
+    stmt_snapshot = build_statement_snapshot(sec_3stmt, prefer_quarterly=prefer_q)
+
+    intel = synthesize_filing_intelligence(
+        c.warehouse,
+        extracted=extracted,
+        stmt_snapshot=stmt_snapshot,
+        force=payload.force,
+        preferred_provider=payload.provider,
+    )
+    return {
+        **extracted,
+        "intelligence": intel,
+    }
+
+
+@app.post("/api/financials/sec/{symbol}/footnotes/hydrate-cache")
+def hydrate_sec_footnotes_local_cache(symbol: str, payload: FootnoteHydratePayload) -> dict[str, Any]:
+    """Persist a shared cloud cache hit (Supabase) into local DuckDB for instant offline reuse."""
+    c = get_ctx()
+    if payload.cik and payload.accession_number and isinstance(payload.intelligence, dict):
+        save_cached_intelligence(c.warehouse, payload.cik.strip(), payload.accession_number.strip(), payload.intelligence)
+        return {"status": "OK", "symbol": symbol.strip().upper()}
+    return {"status": "IGNORED", "symbol": symbol.strip().upper()}
+
+
+@app.post("/api/financials/sec/{symbol}/footnotes/explain-row")
+def explain_sec_statement_row_endpoint(symbol: str, payload: FootnoteExplainRowPayload) -> dict[str, Any]:
+    """On-demand focused explanation + +/- Dollar Bridge for ANY clicked financial statement row."""
+    c = get_ctx()
+    sym = symbol.strip().upper()
+    extracted = c.footnotes.fetch_filing_footnotes(
+        sym,
+        filing_kind=payload.filing_kind,
+        accession=payload.accession,
+        force=False,
+    )
+    prefer_q = str((extracted.get("active_filing") or {}).get("form") or "").upper().startswith("10-Q")
+    try:
+        sec_3stmt = get_full_sec_financial_statements(sym, force=False)
+    except Exception:
+        sec_3stmt = None
+    stmt_snapshot = build_statement_snapshot(sec_3stmt, prefer_quarterly=prefer_q)
+    return explain_single_statement_row(
+        c.warehouse,
+        extracted=extracted,
+        stmt_snapshot=stmt_snapshot,
+        row_key=payload.row_key.strip(),
+        row_label=payload.row_label.strip(),
+        force=payload.force,
+        preferred_provider=payload.provider,
     )
 
 

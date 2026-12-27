@@ -76,7 +76,7 @@ export interface TerminalUserPreferences {
   moversPrefs?: MoversPrefs
   ratiosPrefs?: RatiosPrefs
   financialsPrefs?: {
-    stmtKind?: 'income' | 'balance' | 'cashflow'
+    stmtKind?: 'income' | 'balance' | 'cashflow' | 'footnotes'
     stmtFreq?: 'annual' | 'quarterly'
     stmtMode?: 'values' | 'common_size' | 'yoy'
     windowSize?: 8 | 12 | 999

@@ -170,6 +170,62 @@ GRANT INSERT, UPDATE ON public.app_releases TO authenticated;
 REVOKE ALL ON FUNCTION public.handle_new_auth_user() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.prevent_admin_self_escalation() FROM PUBLIC, anon, authenticated;
 
+-- 8. Shared Public SEC 10-K / 10-Q Footnote Intelligence Cache
+-- SEC filings are public and immutable once filed, so the first user who generates
+-- a filing's AI summary shares it instantaneously ($0 repeat cost) with all users.
+CREATE TABLE IF NOT EXISTS public.sec_footnote_cache (
+    cache_key text PRIMARY KEY,
+    symbol text NOT NULL,
+    cik text NOT NULL,
+    accession_number text NOT NULL,
+    form_type text NOT NULL,
+    filing_date text NOT NULL DEFAULT '',
+    report_date text NOT NULL DEFAULT '',
+    schema_version integer NOT NULL DEFAULT 1,
+    provider text NOT NULL DEFAULT 'AI',
+    model text NOT NULL DEFAULT '',
+    payload jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sec_footnote_cache_symbol ON public.sec_footnote_cache (symbol);
+CREATE INDEX IF NOT EXISTS idx_sec_footnote_cache_cik_acc ON public.sec_footnote_cache (cik, accession_number);
+
+ALTER TABLE public.sec_footnote_cache ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Public read sec footnote cache" ON public.sec_footnote_cache;
+CREATE POLICY "Public read sec footnote cache"
+    ON public.sec_footnote_cache FOR SELECT
+    TO anon, authenticated
+    USING (true);
+
+DROP POLICY IF EXISTS "Authenticated insert sec footnote cache" ON public.sec_footnote_cache;
+CREATE POLICY "Authenticated insert sec footnote cache"
+    ON public.sec_footnote_cache FOR INSERT
+    TO authenticated
+    WITH CHECK (
+        schema_version >= 1
+        AND char_length(accession_number) >= 6
+        AND char_length(symbol) BETWEEN 1 AND 16
+        AND jsonb_typeof(payload) = 'object'
+    );
+
+DROP POLICY IF EXISTS "Authenticated update sec footnote cache" ON public.sec_footnote_cache;
+CREATE POLICY "Authenticated update sec footnote cache"
+    ON public.sec_footnote_cache FOR UPDATE
+    TO authenticated
+    USING (true)
+    WITH CHECK (
+        schema_version >= 1
+        AND char_length(accession_number) >= 6
+        AND char_length(symbol) BETWEEN 1 AND 16
+        AND jsonb_typeof(payload) = 'object'
+    );
+
+GRANT SELECT ON public.sec_footnote_cache TO anon, authenticated;
+GRANT INSERT, UPDATE ON public.sec_footnote_cache TO authenticated;
+
 -- =============================================================================
 -- AFTER you sign up in OpenTerminal with your own email, run this ONE line in
 -- Supabase SQL Editor to unlock your private Owner Dev Mode:

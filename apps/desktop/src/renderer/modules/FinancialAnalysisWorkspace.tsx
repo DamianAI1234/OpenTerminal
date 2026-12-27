@@ -1,7 +1,15 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { FootnoteIntelligenceView } from '../components/FootnoteIntelligenceView'
+import { LineItemFootnoteModal } from '../components/LineItemFootnoteModal'
 import { WorkspaceErrorBanner } from '../components/WorkspaceErrorBanner'
-import { StatementMatrix, terminalApi } from '../lib/api'
+import {
+  FootnoteIntelligencePayload,
+  SecFootnotesBundle,
+  StatementMatrix,
+  terminalApi
+} from '../lib/api'
 import { getCachedPreferences, subscribePreferences, updatePreferences } from '../lib/preferences'
+import { fetchSharedFootnoteCache, saveSharedFootnoteCache } from '../lib/supabaseAccount'
 
 interface FinancialAnalysisWorkspaceProps {
   symbol: string
@@ -54,7 +62,9 @@ export const FinancialAnalysisWorkspace: React.FC<FinancialAnalysisWorkspaceProp
   onAskAiAnalyst
 }) => {
   const initFin = getCachedPreferences().financialsPrefs
-  const [stmtKind, setStmtKind] = useState<'income' | 'balance' | 'cashflow'>(() => initFin?.stmtKind || 'income')
+  const [stmtKind, setStmtKind] = useState<'income' | 'balance' | 'cashflow' | 'footnotes'>(
+    () => initFin?.stmtKind || 'income'
+  )
   const [stmtFreq, setStmtFreq] = useState<'annual' | 'quarterly'>(() => initFin?.stmtFreq || 'annual')
   const [stmtMode, setStmtMode] = useState<'values' | 'common_size' | 'yoy'>(() => initFin?.stmtMode || 'values')
   const [hideEmptyRows, setHideEmptyRows] = useState(() => initFin?.hideEmptyRows ?? true)
@@ -63,6 +73,23 @@ export const FinancialAnalysisWorkspace: React.FC<FinancialAnalysisWorkspaceProp
   const [windowSize, setWindowSize] = useState<8 | 12 | 999>(() => initFin?.windowSize || 8)
   const [anchorPeriod, setAnchorPeriod] = useState<string>('LATEST')
   const [selectedYearFilter, setSelectedYearFilter] = useState<string>('ALL')
+
+  // Footnote Intelligence & Click-Any-Row Pop-Up State
+  const [footnotesBundle, setFootnotesBundle] = useState<SecFootnotesBundle | null>(null)
+  const [footnotesSym, setFootnotesSym] = useState('')
+  const [footnotesLoading, setFootnotesLoading] = useState(false)
+  const [footnotesError, setFootnotesError] = useState('')
+  const [synthesizingFiling, setSynthesizingFiling] = useState(false)
+  const [synthesizingRow, setSynthesizingRow] = useState(false)
+  const [selectedFilingReq, setSelectedFilingReq] = useState<{ kind: string; accession?: string }>({ kind: '10-K' })
+  const [footnotesReloadKey, setFootnotesReloadKey] = useState(0)
+  const [focusNoteId, setFocusNoteId] = useState<string | null>(null)
+  const [inspectedRow, setInspectedRow] = useState<{
+    statementKind: 'income' | 'balance' | 'cashflow'
+    row: StatementMatrix['rows'][number]
+    periods: string[]
+  } | null>(null)
+  const fnReqIdRef = useRef(0)
 
   // Hydrate statement view prefs from permanent disk vault if they finish loading after mount
   useEffect(() => {
@@ -78,7 +105,7 @@ export const FinancialAnalysisWorkspace: React.FC<FinancialAnalysisWorkspaceProp
   }, [])
 
   const saveFinPrefs = (patch: {
-    stmtKind?: 'income' | 'balance' | 'cashflow'
+    stmtKind?: 'income' | 'balance' | 'cashflow' | 'footnotes'
     stmtFreq?: 'annual' | 'quarterly'
     stmtMode?: 'values' | 'common_size' | 'yoy'
     windowSize?: 8 | 12 | 999
@@ -115,6 +142,194 @@ export const FinancialAnalysisWorkspace: React.FC<FinancialAnalysisWorkspaceProp
     setSelectedYearFilter('ALL')
   }, [symbol, stmtFreq])
 
+  // Reset footnote modal & selected filing when ticker changes
+  useEffect(() => {
+    setInspectedRow(null)
+    setFocusNoteId(null)
+    setSelectedFilingReq({ kind: '10-K' })
+  }, [symbol])
+
+  // Automatic 2-Layer Cached Footnote Intelligence Loader:
+  //   1. Fast deterministic SEC extraction + DuckDB local cache check (<1.5s, $0)
+  //   2. If not cached locally -> check Shared Supabase Cache (~80ms, $0) -> hydrate DuckDB
+  //   3. If cache miss -> automatic 1-pass fast-AI synthesis (~$0-$0.01) -> share to Supabase!
+  useEffect(() => {
+    if (!isActive) return
+    const reqId = ++fnReqIdRef.current
+    let cancelled = false
+    const isFreshSync = footnotesReloadKey > 0
+
+    const run = async (): Promise<void> => {
+      setFootnotesLoading(true)
+      setFootnotesError('')
+      try {
+        const extracted = await terminalApi.getSecFootnotes(
+          symbol,
+          selectedFilingReq.kind,
+          selectedFilingReq.accession,
+          false
+        )
+        if (cancelled || reqId !== fnReqIdRef.current) return
+        setFootnotesBundle(extracted)
+        setFootnotesSym(symbol)
+        setFootnotesLoading(false)
+
+        if (extracted.status !== 'OK' || !extracted.active_filing?.accession_number || !extracted.cik) {
+          return
+        }
+
+        // Already cached locally in DuckDB (and user didn't click Re-Synthesize)
+        if (extracted.intelligence && !isFreshSync) {
+          return
+        }
+
+        const af = extracted.active_filing
+        const cacheKey = af.cache_key || `${extracted.cik}:${af.accession_number}:v1`
+
+        // Layer 2: Check Shared Supabase Cache before invoking any AI tokens
+        if (!isFreshSync) {
+          const shared = await fetchSharedFootnoteCache(cacheKey)
+          if (cancelled || reqId !== fnReqIdRef.current) return
+          if (shared && typeof shared === 'object' && 'executive_brief' in shared) {
+            const intel = shared as unknown as FootnoteIntelligencePayload
+            setFootnotesBundle((prev) => (prev ? { ...prev, intelligence: intel } : prev))
+            // Persist shared hit into local DuckDB so future opens are 0ms offline
+            terminalApi
+              .hydrateSecFootnotesCache(symbol, {
+                cik: extracted.cik,
+                accession_number: af.accession_number,
+                intelligence: intel
+              })
+              .catch(() => {})
+            return
+          }
+        }
+
+        // Layer 3: Single-pass fast AI synthesis (automatic & cached forever per filing)
+        setSynthesizingFiling(true)
+        const synthesized = await terminalApi.synthesizeSecFootnotes(symbol, {
+          filing_kind: af.form || selectedFilingReq.kind,
+          accession: af.accession_number,
+          force: isFreshSync
+        })
+        if (cancelled || reqId !== fnReqIdRef.current) return
+        setFootnotesBundle(synthesized)
+        setFootnotesSym(symbol)
+        if (isFreshSync) setFootnotesReloadKey(0)
+
+        // Share genuine AI syntheses to Supabase so other users get $0 instant loads
+        if (synthesized.intelligence?.is_ai_generated && synthesized.cik && synthesized.active_filing) {
+          saveSharedFootnoteCache({
+            cache_key: synthesized.active_filing.cache_key || cacheKey,
+            symbol,
+            cik: synthesized.cik,
+            accession_number: synthesized.active_filing.accession_number,
+            form_type: synthesized.active_filing.form || '10-K',
+            filing_date: synthesized.active_filing.filing_date || '',
+            report_date: synthesized.active_filing.report_date || '',
+            schema_version: synthesized.intelligence.schema_version || 1,
+            provider: synthesized.intelligence.provider || 'AI',
+            model: synthesized.intelligence.model || '',
+            payload: synthesized.intelligence as unknown as Record<string, unknown>
+          }).catch(() => {})
+        }
+      } catch (err) {
+        if (!cancelled && reqId === fnReqIdRef.current) {
+          setFootnotesError(err instanceof Error ? err.message : `Failed to load SEC footnotes for ${symbol}`)
+        }
+      } finally {
+        if (!cancelled && reqId === fnReqIdRef.current) {
+          setFootnotesLoading(false)
+          setSynthesizingFiling(false)
+        }
+      }
+    }
+
+    run()
+    return () => {
+      cancelled = true
+    }
+  }, [isActive, symbol, selectedFilingReq.kind, selectedFilingReq.accession, footnotesReloadKey])
+
+  const handleRequestRowSynthesis = useCallback(
+    async (rowKey: string, rowLabel: string, force = false): Promise<void> => {
+      if (!footnotesBundle?.active_filing) return
+      setSynthesizingRow(true)
+      try {
+        const res = await terminalApi.explainSecStatementRow(symbol, {
+          row_key: rowKey,
+          row_label: rowLabel,
+          filing_kind: footnotesBundle.active_filing.form || '10-K',
+          accession: footnotesBundle.active_filing.accession_number,
+          force
+        })
+        setFootnotesBundle((prev) => {
+          if (!prev) return prev
+          const curIntel: FootnoteIntelligencePayload = prev.intelligence || {
+            schema_version: 1,
+            is_ai_generated: Boolean(res.explanation.is_ai_synthesized),
+            provider: res.provider,
+            model: res.model,
+            generated_at: new Date().toISOString(),
+            cache_hit: res.cache_hit,
+            executive_brief: {
+              headline: `${prev.entity_name || symbol} SEC Footnote Brief`,
+              story_summary: '',
+              capital_allocation_stance: 'BALANCED_COMPOUNDER',
+              key_takeaways: []
+            },
+            money_flow_pillars: {
+              where_revenue_comes_from: { summary: '', drivers: [] },
+              where_money_is_spent: { summary: '', drivers: [] },
+              debt_and_commitments: { summary: '', drivers: [] }
+            },
+            accounting_quality_flags: [],
+            what_changed: [],
+            note_summaries: {},
+            line_item_explanations: {}
+          }
+          return {
+            ...prev,
+            intelligence: {
+              ...curIntel,
+              line_item_explanations: {
+                ...curIntel.line_item_explanations,
+                [rowKey]: res.explanation
+              }
+            }
+          }
+        })
+      } catch {
+        // non-fatal; deterministic SEC tables remain visible
+      } finally {
+        setSynthesizingRow(false)
+      }
+    },
+    [footnotesBundle, symbol]
+  )
+
+  const handleInspectRowByKey = useCallback(
+    (rowKey: string, preferredStatement?: 'income' | 'balance' | 'cashflow'): void => {
+      if (!secData) return
+      const freqBlock = secData.statements[stmtFreq]
+      const order: Array<'income' | 'balance' | 'cashflow'> = preferredStatement
+        ? [
+            preferredStatement,
+            ...(['income', 'balance', 'cashflow'] as const).filter((k) => k !== preferredStatement)
+          ]
+        : ['income', 'balance', 'cashflow']
+      for (const sk of order) {
+        const mat = freqBlock[sk]
+        const found = mat?.rows?.find((r) => r.key === rowKey)
+        if (found) {
+          setInspectedRow({ statementKind: sk, row: found, periods: mat.periods || [] })
+          return
+        }
+      }
+    },
+    [secData, stmtFreq]
+  )
+
   useEffect(() => {
     if (!isActive) return
     if (loadedSym === symbol && secData && retryKey === 0) return
@@ -146,8 +361,10 @@ export const FinancialAnalysisWorkspace: React.FC<FinancialAnalysisWorkspaceProp
     }
   }, [isActive, symbol, retryKey])
 
-  const activeMatrix = secData?.statements[stmtFreq][stmtKind]
+  const activeStmtKind: 'income' | 'balance' | 'cashflow' = stmtKind === 'footnotes' ? 'income' : stmtKind
+  const activeMatrix = secData?.statements[stmtFreq][activeStmtKind]
   const allPeriods = activeMatrix?.periods || []
+  const currentFootnotes = footnotesSym === symbol ? footnotesBundle : null
 
   // Distinct years available in the current frequency (10-K or 10-Q)
   const availableYears = useMemo(() => {
@@ -278,8 +495,18 @@ export const FinancialAnalysisWorkspace: React.FC<FinancialAnalysisWorkspaceProp
                   </tr>
                 )}
                 <tr
-                  style={{ background: isHl ? 'rgba(255, 255, 255, 0.03)' : undefined }}
-                  title={row.xbrl_tag ? `SEC XBRL Tag: us-gaap:${row.xbrl_tag}` : 'Derived Institutional Metric'}
+                  onClick={() =>
+                    setInspectedRow({
+                      statementKind: activeStmtKind,
+                      row,
+                      periods: visiblePeriods.length ? visiblePeriods : allPeriods
+                    })
+                  }
+                  style={{
+                    background: isHl ? 'rgba(255, 255, 255, 0.03)' : undefined,
+                    cursor: 'pointer'
+                  }}
+                  title={`Click for Footnote Intelligence & $ Bridge${row.xbrl_tag ? ` · us-gaap:${row.xbrl_tag}` : ''}`}
                 >
                   <td
                     style={{
@@ -288,8 +515,49 @@ export const FinancialAnalysisWorkspace: React.FC<FinancialAnalysisWorkspaceProp
                       paddingLeft: row.is_ratio ? 20 : 10
                     }}
                   >
-                    <span style={{ color: '#64748b', marginRight: 6 }}>•</span>
-                    {row.label}
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8
+                      }}
+                    >
+                      <span>
+                        <span style={{ color: '#64748b', marginRight: 6 }}>•</span>
+                        {row.label}
+                      </span>
+                      {(() => {
+                        const paired = currentFootnotes?.row_note_map?.[row.key] || []
+                        const hasAi = Boolean(
+                          currentFootnotes?.intelligence?.line_item_explanations?.[row.key]?.is_ai_synthesized
+                        )
+                        if (!paired.length && !hasAi) return null
+                        return (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                            {paired.slice(0, 2).map((lnk) => (
+                              <span
+                                key={lnk.note_id}
+                                className="mono"
+                                style={{
+                                  fontSize: 9,
+                                  fontWeight: 700,
+                                  padding: '1px 5px',
+                                  borderRadius: 4,
+                                  background: hasAi ? 'rgba(56, 189, 248, 0.14)' : 'rgba(255, 255, 255, 0.07)',
+                                  border: hasAi
+                                    ? '1px solid rgba(56, 189, 248, 0.3)'
+                                    : '1px solid rgba(255, 255, 255, 0.1)',
+                                  color: hasAi ? '#7dd3fc' : '#94a3b8'
+                                }}
+                              >
+                                {lnk.note_id}
+                              </span>
+                            ))}
+                          </span>
+                        )
+                      })()}
+                    </div>
                   </td>
                   {visiblePeriods.map((p) => {
                     const v = row[stmtMode][p]
@@ -335,72 +603,97 @@ export const FinancialAnalysisWorkspace: React.FC<FinancialAnalysisWorkspaceProp
             [
               ['income', 'INCOME STATEMENT'],
               ['balance', 'BALANCE SHEET'],
-              ['cashflow', 'CASH FLOW STATEMENT']
+              ['cashflow', 'CASH FLOW STATEMENT'],
+              ['footnotes', 'FOOTNOTE INTELLIGENCE']
             ] as const
           ).map(([id, lbl]) => (
             <button
               key={id}
               className={`terminal-btn ${stmtKind === id ? 'active' : ''}`}
+              style={
+                id === 'footnotes'
+                  ? { display: 'inline-flex', alignItems: 'center', gap: 6 }
+                  : undefined
+              }
               onClick={() => {
                 setStmtKind(id)
                 saveFinPrefs({ stmtKind: id })
               }}
             >
+              {id === 'footnotes' && (
+                <span
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: '50%',
+                    background: synthesizingFiling
+                      ? '#38bdf8'
+                      : currentFootnotes?.intelligence?.is_ai_generated
+                        ? '#34d399'
+                        : '#94a3b8',
+                    display: 'inline-block'
+                  }}
+                />
+              )}
               {lbl}
             </button>
           ))}
 
-          <span style={{ width: 6 }} />
-          <button
-            className={`terminal-btn ${stmtFreq === 'annual' ? 'cyan-active' : ''}`}
-            onClick={() => {
-              setStmtFreq('annual')
-              saveFinPrefs({ stmtFreq: 'annual' })
-            }}
-          >
-            ANNUAL 10-K ({stats?.annual_count ?? secData?.statements.annual.income.periods.length ?? 0}Y)
-          </button>
-          <button
-            className={`terminal-btn ${stmtFreq === 'quarterly' ? 'cyan-active' : ''}`}
-            onClick={() => {
-              setStmtFreq('quarterly')
-              saveFinPrefs({ stmtFreq: 'quarterly' })
-            }}
-          >
-            QUARTERLY 10-Q ({stats?.quarterly_count ?? secData?.statements.quarterly.income.periods.length ?? 0}Q)
-          </button>
+          {stmtKind !== 'footnotes' && (
+            <>
+              <span style={{ width: 6 }} />
+              <button
+                className={`terminal-btn ${stmtFreq === 'annual' ? 'cyan-active' : ''}`}
+                onClick={() => {
+                  setStmtFreq('annual')
+                  saveFinPrefs({ stmtFreq: 'annual' })
+                }}
+              >
+                ANNUAL 10-K ({stats?.annual_count ?? secData?.statements.annual.income.periods.length ?? 0}Y)
+              </button>
+              <button
+                className={`terminal-btn ${stmtFreq === 'quarterly' ? 'cyan-active' : ''}`}
+                onClick={() => {
+                  setStmtFreq('quarterly')
+                  saveFinPrefs({ stmtFreq: 'quarterly' })
+                }}
+              >
+                QUARTERLY 10-Q ({stats?.quarterly_count ?? secData?.statements.quarterly.income.periods.length ?? 0}Q)
+              </button>
 
-          <span style={{ width: 6 }} />
-          {(
-            [
-              ['values', '$ MILLIONS'],
-              ['common_size', 'COMMON-SIZE %'],
-              ['yoy', 'YoY GROWTH %']
-            ] as const
-          ).map(([m, lbl]) => (
-            <button
-              key={m}
-              className={`terminal-btn ${stmtMode === m ? 'active' : ''}`}
-              onClick={() => {
-                setStmtMode(m)
-                saveFinPrefs({ stmtMode: m })
-              }}
-            >
-              {lbl}
-            </button>
-          ))}
+              <span style={{ width: 6 }} />
+              {(
+                [
+                  ['values', '$ MILLIONS'],
+                  ['common_size', 'COMMON-SIZE %'],
+                  ['yoy', 'YoY GROWTH %']
+                ] as const
+              ).map(([m, lbl]) => (
+                <button
+                  key={m}
+                  className={`terminal-btn ${stmtMode === m ? 'active' : ''}`}
+                  onClick={() => {
+                    setStmtMode(m)
+                    saveFinPrefs({ stmtMode: m })
+                  }}
+                >
+                  {lbl}
+                </button>
+              ))}
 
-          <button
-            className={`terminal-btn ${!hideEmptyRows ? 'cyan-active' : ''}`}
-            style={{ marginLeft: 4 }}
-            onClick={() => {
-              const next = !hideEmptyRows
-              setHideEmptyRows(next)
-              saveFinPrefs({ hideEmptyRows: next })
-            }}
-          >
-            {hideEmptyRows ? `POPULATED (${populatedRowCount})` : 'SHOW ALL LINES'}
-          </button>
+              <button
+                className={`terminal-btn ${!hideEmptyRows ? 'cyan-active' : ''}`}
+                style={{ marginLeft: 4 }}
+                onClick={() => {
+                  const next = !hideEmptyRows
+                  setHideEmptyRows(next)
+                  saveFinPrefs({ hideEmptyRows: next })
+                }}
+              >
+                {hideEmptyRows ? `POPULATED (${populatedRowCount})` : 'SHOW ALL LINES'}
+              </button>
+            </>
+          )}
         </div>
 
         <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -435,7 +728,8 @@ export const FinancialAnalysisWorkspace: React.FC<FinancialAnalysisWorkspaceProp
         </div>
       </div>
 
-      {/* Row 2: 20-Year / Max SEC Historical Window Selector (Year & Quarter Dropdowns — Defaults to Newest 8 Periods) */}
+      {/* Row 2: 20-Year / Max SEC Historical Window Selector (Only in 3-Statement Table Modes) */}
+      {stmtKind !== 'footnotes' && (
       <div
         className="section-card mono"
         style={{
@@ -553,6 +847,7 @@ export const FinancialAnalysisWorkspace: React.FC<FinancialAnalysisWorkspaceProp
           ))}
         </div>
       </div>
+      )}
 
       {/* Profitability, Liquidity & Capital Structure Strip (Full Tab Mode Only) */}
       {!compact && prof && loadedSym === symbol && (
@@ -604,47 +899,92 @@ export const FinancialAnalysisWorkspace: React.FC<FinancialAnalysisWorkspaceProp
         </div>
       )}
 
-      {/* Full Audited SEC EDGAR Financial Table */}
-      <div className="section-card" style={{ overflowX: 'auto' }}>
-        <div className="section-title">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-            <span style={{ width: 2.5, height: 13, borderRadius: 2, background: 'var(--accent)', display: 'inline-block' }} />
-            FA // {symbol} FULL SEC EDGAR {stmtKind.toUpperCase()} (
-            {stmtFreq === 'annual' ? '10-K ANNUAL' : '10-Q STANDALONE + Q4'}) — SHOWING {visiblePeriods.length} OF{' '}
-            {allPeriods.length} ARCHIVED PERIODS
-          </span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span className={secData?.source === 'SEC_EDGAR_XBRL' ? 'pos mono' : 'muted mono'} style={{ fontSize: 10 }}>
-              {loading
-                ? 'FETCHING OFFICIAL 20Y/MAX SEC EDGAR XBRL...'
-                : secData?.source === 'SEC_EDGAR_XBRL'
-                  ? `● SEC EDGAR VERIFIED (${populatedRowCount} LINES)`
-                  : 'YAHOO FINANCE FALLBACK'}
+      {/* Main Workspace Body: Footnote Intelligence View OR Full Audited SEC 3-Statement Table */}
+      {stmtKind === 'footnotes' ? (
+        <FootnoteIntelligenceView
+          symbol={symbol}
+          bundle={currentFootnotes}
+          loading={footnotesLoading}
+          synthesizing={synthesizingFiling}
+          error={footnotesError}
+          focusNoteId={focusNoteId}
+          onSelectFiling={(kind, accession) => setSelectedFilingReq({ kind, accession })}
+          onResynthesize={() => setFootnotesReloadKey((k) => k + 1)}
+          onRetry={() => setFootnotesReloadKey((k) => k + 1)}
+          onInspectRowKey={(rk) => handleInspectRowByKey(rk)}
+          onOpenExternal={openExternal}
+          onAskAiAnalyst={onAskAiAnalyst}
+        />
+      ) : (
+        <div className="section-card" style={{ overflowX: 'auto' }}>
+          <div className="section-title">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <span style={{ width: 2.5, height: 13, borderRadius: 2, background: 'var(--accent)', display: 'inline-block' }} />
+              FA // {symbol} FULL SEC EDGAR {activeStmtKind.toUpperCase()} (
+              {stmtFreq === 'annual' ? '10-K ANNUAL' : '10-Q STANDALONE + Q4'}) — SHOWING {visiblePeriods.length} OF{' '}
+              {allPeriods.length} ARCHIVED PERIODS
+              <span className="mono muted" style={{ fontSize: 10, fontWeight: 500, marginLeft: 6 }}>
+                · Click any row for Footnote Breakdown &amp; $ Bridge
+              </span>
             </span>
-            <button
-              className="terminal-btn"
-              style={{ padding: '2px 8px', fontSize: 10 }}
-              onClick={() => setRetryKey((k) => k + 1)}
-            >
-              ↻ Re-Sync SEC
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span className={secData?.source === 'SEC_EDGAR_XBRL' ? 'pos mono' : 'muted mono'} style={{ fontSize: 10 }}>
+                {loading
+                  ? 'FETCHING OFFICIAL 20Y/MAX SEC EDGAR XBRL...'
+                  : secData?.source === 'SEC_EDGAR_XBRL'
+                    ? `● SEC EDGAR VERIFIED (${populatedRowCount} LINES)`
+                    : 'YAHOO FINANCE FALLBACK'}
+              </span>
+              <button
+                className="terminal-btn"
+                style={{ padding: '2px 8px', fontSize: 10 }}
+                onClick={() => setRetryKey((k) => k + 1)}
+              >
+                ↻ Re-Sync SEC
+              </button>
+            </div>
           </div>
-        </div>
 
-        {loading && (!secData || loadedSym !== symbol) ? (
-          <div className="mono muted" style={{ padding: 28, textAlign: 'center' }}>
-            Downloading full audited 10-K & 10-Q XBRL history (up to 20+ years) from data.sec.gov for {symbol}...
-          </div>
-        ) : !loading && error ? (
-          <WorkspaceErrorBanner
-            title={`SEC EDGAR Financials Error (${symbol})`}
-            message={error}
-            onRetry={() => setRetryKey((k) => k + 1)}
-          />
-        ) : (
-          activeMatrix && renderStatementTable(activeMatrix)
-        )}
-      </div>
+          {loading && (!secData || loadedSym !== symbol) ? (
+            <div className="mono muted" style={{ padding: 28, textAlign: 'center' }}>
+              Downloading full audited 10-K &amp; 10-Q XBRL history (up to 20+ years) from data.sec.gov for {symbol}...
+            </div>
+          ) : !loading && error ? (
+            <WorkspaceErrorBanner
+              title={`SEC EDGAR Financials Error (${symbol})`}
+              message={error}
+              onRetry={() => setRetryKey((k) => k + 1)}
+            />
+          ) : (
+            activeMatrix && renderStatementTable(activeMatrix)
+          )}
+        </div>
+      )}
+
+      {/* Connected Experience #1: Click-Any-Row Footnote Pop-Up */}
+      {inspectedRow && (
+        <LineItemFootnoteModal
+          symbol={symbol}
+          entityName={secData?.entity_name || String(prof?.name || symbol)}
+          statementKind={inspectedRow.statementKind}
+          row={inspectedRow.row}
+          periods={inspectedRow.periods}
+          footnotesBundle={currentFootnotes}
+          footnotesLoading={footnotesLoading}
+          synthesizingFiling={synthesizingFiling}
+          synthesizingRow={synthesizingRow}
+          onClose={() => setInspectedRow(null)}
+          onRequestRowSynthesis={handleRequestRowSynthesis}
+          onJumpToRow={(rk, preferredStmt) => handleInspectRowByKey(rk, preferredStmt)}
+          onOpenFootnoteIntelligence={(noteId) => {
+            setFocusNoteId(noteId || null)
+            setStmtKind('footnotes')
+            saveFinPrefs({ stmtKind: 'footnotes' })
+          }}
+          onAskAiAnalyst={onAskAiAnalyst}
+          onOpenExternal={openExternal}
+        />
+      )}
     </div>
   )
 }
